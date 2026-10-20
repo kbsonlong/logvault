@@ -131,6 +131,45 @@ func TestErrorsDoNotLeakAuthKey(t *testing.T) {
 	}
 }
 
+func TestRedirectDoesNotForwardAuthKeyWithCustomRedirectPolicy(t *testing.T) {
+	const authKey = "never-forward-this-key"
+	var targetRequests int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRequests++
+		if got := r.URL.Query().Get("authKey"); got != "" {
+			t.Errorf("redirect target received authKey %q", got)
+		}
+	}))
+	defer target.Close()
+
+	var customRedirectCalls int
+	providedClient := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		customRedirectCalls++
+		return nil
+	}}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	client, err := NewClient(origin.URL, providedClient, authKey, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if providedClient.CheckRedirect == nil {
+		t.Fatal("NewClient modified the caller's HTTP client")
+	}
+	if _, err := client.ListSnapshots(context.Background()); err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatalf("ListSnapshots redirect error = %v, want HTTP status 307", err)
+	}
+	if targetRequests != 0 {
+		t.Fatalf("redirect target received %d requests, want none", targetRequests)
+	}
+	if customRedirectCalls != 0 {
+		t.Fatalf("caller redirect hook ran %d times, want none", customRedirectCalls)
+	}
+}
+
 func TestResponseBodyIsBounded(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `[`+mustJSON(t, strings.Repeat("x", maxResponseBytes))+`]`)

@@ -62,12 +62,10 @@ func NewClient(baseURL string, httpClient *http.Client, authKey, snapshotRoot st
 		httpClient = &http.Client{Timeout: defaultTimeout}
 	}
 	// Never let an API response redirect a request that carries authKey to a
-	// different host. Preserve an explicitly supplied caller redirect policy.
+	// different host, even if the caller supplied a permissive redirect policy.
 	clientCopy := *httpClient
-	if clientCopy.CheckRedirect == nil {
-		clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return &Client{baseURL: parsed, root: root, http: &clientCopy, authKey: authKey}, nil
 }
