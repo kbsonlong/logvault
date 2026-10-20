@@ -260,7 +260,7 @@ Lease 解决的是任务协调，不是 S3 的事务锁。
 
 在旧任务暂停、网络隔离或进程长时间阻塞时，可能出现 Lease 过期后新任务已经接管，而旧任务仍继续运行的情况。
 
-每个任务必须有稳定的 `partition_id`（Region + UTC 日期）、唯一的 `attempt_id`（每次执行一个）、每次获取或接管 Lease 时递增的 `fencing_token`，以及每次正式归档发布时递增的 `archive_generation`。成功获取 Lease 后，Controller 还必须通过状态存储条件更新登记当前 `active_attempt_id` 和 `fencing_token`；新任务接管时递增 token 并替换 active attempt。每个 attempt 只能写入自己的不可变 S3 前缀，例如 `partition=YYYYMMDD/attempt=<attempt_id>/data/`，不得写入可被其他 attempt 覆盖的数据 Key。
+每个任务必须有稳定的 `partition_id`（Region + UTC 日期）、每个逻辑归档尝试唯一的 `attempt_id`、每次获取或接管 Lease 时递增的 `fencing_token`，以及每次正式归档发布时递增的 `archive_generation`。进程重启或 Lease 接管若继续已有快照或 multipart checkpoint，应沿用该逻辑 attempt 的 ID；没有可恢复进度的新尝试才生成新 ID。成功获取 Lease 后，Controller 还必须通过状态存储条件更新登记当前 `active_attempt_id` 和 `fencing_token`。每个 attempt 只能写入自己的不可变 S3 前缀，例如 `partition=YYYYMMDD/attempt=<attempt_id>/data/`，不得写入可被其他 attempt 覆盖的数据 Key。
 
 正式提交由状态存储的条件更新决定：仅当 `active_attempt_id`、`fencing_token` 和当前 `committed_generation` 都与预期值相同、没有其它 `pending_commit`，且任务是合法的首次提交或经账本确认的迟到数据补档时，才可写入提交决定。被接管的旧任务即使恢复运行，也无法通过该条件更新。DynamoDB 可作为生产状态存储候选，通过条件表达式实现该栅栏；Lease 仍负责减少并发工作，不能代替条件更新。当前代码使用独立可变 S3 Bucket 和 ETag 条件写入，并已在本地 MinIO 验证 CAS；这只验证适配器行为，不代表已完成目标集群的多副本故障、账号权限和灾备验收。
 
@@ -350,7 +350,7 @@ s3://pci-vlogs-archive-sg/
 
 ### 9.2 处理步骤
 
-1. LogVault Controller 获取该分区 Lease，创建唯一 `attempt_id`，并用状态存储条件更新递增 `fencing_token`、登记 `active_attempt_id`，读取当前 `committed_generation` 并计算目标 `archive_generation`。
+1. LogVault Controller 获取该分区 Lease 并读取状态。若有 `pending_commit`，接管者按第 7 节修复既有提交；否则，有可恢复快照或 multipart checkpoint 的未提交尝试沿用其 `attempt_id`，没有可恢复进度时才创建新 ID。随后用状态存储条件更新递增 `fencing_token`、登记 `active_attempt_id`，读取当前 `committed_generation` 并计算目标 `archive_generation`。
 2. 检查采集批次账本、A/B 交付状态和迟到日志，确认候选分区满足封存条件。
 3. 选择 A 作为正常来源；若故障接管使用 B，必须先证明 B 覆盖了账本要求的全部事件。
 4. 调用 VictoriaLogs 快照 API 并记录返回的快照路径。
