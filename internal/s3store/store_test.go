@@ -314,6 +314,39 @@ func TestUploadPartRequiresSeekableExactBytesAndUsesSHA256(t *testing.T) {
 	}
 }
 
+func TestUploadBandwidthLimiterAccountsEveryRead(t *testing.T) {
+	store := newWithAPI(&fakeAPI{}, Config{Bucket: "archive", Region: "us-east-1", UploadBytesPerSecond: 1024})
+	if store.limiter == nil {
+		t.Fatal("positive upload rate must enable the shared rate limiter")
+	}
+	unlimited := newWithAPI(&fakeAPI{}, Config{Bucket: "archive", Region: "us-east-1"})
+	if unlimited.limiter != nil {
+		t.Fatal("zero upload rate must leave uploads unlimited")
+	}
+
+	data := bytes.Repeat([]byte("x"), 150_000)
+	limiter := &countingLimiter{}
+	reader := &rateLimitedReader{ctx: context.Background(), r: bytes.NewReader(data), limiter: limiter}
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) || limiter.total != len(data) || limiter.calls < 2 {
+		t.Fatalf("rate-limited reads copied %d bytes and charged %d in %d calls", len(got), limiter.total, limiter.calls)
+	}
+}
+
+type countingLimiter struct {
+	total int
+	calls int
+}
+
+func (l *countingLimiter) WaitN(_ context.Context, n int) error {
+	l.total += n
+	l.calls++
+	return nil
+}
+
 func testCheckpoint() MultipartCheckpoint {
 	return MultipartCheckpoint{Bucket: "archive", Key: "archive/object", UploadID: "upload-1", Size: minMultipartPartSize, PartSize: minMultipartPartSize, SHA256Hex: strings.Repeat("a", 64), RetainUntil: time.Now().Add(time.Hour).UTC().Truncate(time.Second)}
 }
