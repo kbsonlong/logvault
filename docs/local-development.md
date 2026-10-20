@@ -42,18 +42,19 @@ rtk docker run --rm --network logvault_default --entrypoint /bin/sh \
 
 ## Run S3 integration tests
 
-After the S3 adapter has been implemented, run its tagged integration tests with the local endpoint and test credentials:
+Run the tagged S3 and archive state-store integration tests with the local endpoint and test credentials:
 
 ```sh
 LOGVAULT_MINIO_ENDPOINT=http://localhost:9000 \
 LOGVAULT_MINIO_ACCESS_KEY=logvault-local \
 LOGVAULT_MINIO_SECRET_KEY=logvault-local-secret \
 LOGVAULT_MINIO_BUCKET=logvault-archive-local \
+LOGVAULT_MINIO_STATE_BUCKET=logvault-state-local \
 LOGVAULT_MINIO_REGION=us-east-1 \
-rtk test go test -tags=integration ./internal/s3store/...
+rtk test go test -tags=integration ./internal/s3store/... ./internal/archive/...
 ```
 
-The integration tests should create uniquely prefixed objects and verify exact version reads, SHA-256, and retention metadata. Because the archive bucket uses Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive state must use the separate `logvault-state-local` bucket with conditional `PutObject` writes; never point `S3StateStore` at the Object Lock archive bucket.
+The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, and state-store ETag CAS. Because the archive bucket uses Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive state must use the separate `logvault-state-local` bucket with conditional `PutObject` writes; never point `S3StateStore` at the Object Lock archive bucket.
 
 ## Stop or reset
 
