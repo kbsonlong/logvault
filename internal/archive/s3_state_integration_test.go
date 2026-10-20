@@ -3,11 +3,13 @@
 package archive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -160,6 +162,22 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 		if head.RetentionMode != "COMPLIANCE" || head.VersionID != ref.VersionID {
 			t.Fatalf("archive object is not locked at the committed version: %+v", head)
 		}
+	}
+
+	restoreDir := filepath.Join(t.TempDir(), "restored")
+	restoredManifest, err := DownloadCommittedArchive(ctx, service.States, service.Objects, committed.PartitionID, restoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredManifest.ArchiveGeneration != committed.CommittedGeneration {
+		t.Fatalf("restored generation = %d, want %d", restoredManifest.ArchiveGeneration, committed.CommittedGeneration)
+	}
+	restored, err := os.ReadFile(filepath.Join(restoreDir, "snapshot-0000", "partition.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(restored, data) {
+		t.Fatal("restored snapshot differs from the uploaded source bytes")
 	}
 }
 

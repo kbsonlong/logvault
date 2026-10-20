@@ -1,0 +1,244 @@
+package archive
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const maxArchiveMetadataBytes = 16 << 20
+
+type commitMarker struct {
+	SchemaVersion  int       `json:"schema_version"`
+	PartitionID    string    `json:"partition_id"`
+	Region         string    `json:"region"`
+	Partition      string    `json:"partition"`
+	AttemptID      string    `json:"attempt_id"`
+	Generation     int64     `json:"archive_generation"`
+	FencingToken   int64     `json:"fencing_token"`
+	Manifest       ObjectRef `json:"manifest"`
+	ManifestSHA256 string    `json:"manifest_sha256"`
+}
+
+// DownloadCommittedArchive verifies the authoritative commit, manifest, and
+// exact data object versions, then writes the verified snapshot into a new
+// destination directory. It does not modify VictoriaLogs storage.
+func DownloadCommittedArchive(ctx context.Context, states StateStore, objects ObjectStore, partitionID, destination string) (Manifest, error) {
+	if states == nil || objects == nil {
+		return Manifest{}, errors.New("archive state and object stores are required")
+	}
+	if strings.TrimSpace(partitionID) == "" {
+		return Manifest{}, errors.New("partition ID is required")
+	}
+	if strings.TrimSpace(destination) == "" {
+		return Manifest{}, errors.New("restore destination is required")
+	}
+	state, _, err := states.Load(ctx, partitionID)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("load committed archive state: %w", err)
+	}
+	if state.PartitionID != partitionID || state.Region == "" || state.PartitionDate == "" {
+		return Manifest{}, errors.New("archive state identity is incomplete or does not match the requested partition")
+	}
+	if _, err := time.Parse("20060102", state.PartitionDate); err != nil || state.PartitionID != state.Region+"/"+state.PartitionDate {
+		return Manifest{}, errors.New("archive state has an invalid region or UTC partition date")
+	}
+	if state.Committed == nil || state.CommittedGeneration < 1 || state.Committed.ArchiveGeneration != state.CommittedGeneration {
+		return Manifest{}, errors.New("partition has no authoritative committed archive generation")
+	}
+	if state.Committed.Commit.VersionID == "" || state.Committed.Manifest.VersionID == "" {
+		return Manifest{}, errors.New("committed archive is missing exact object version references")
+	}
+
+	markerBytes, markerRef, err := readExactObject(ctx, objects, state.Committed.Commit, maxArchiveMetadataBytes)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("read exact commit marker: %w", err)
+	}
+	if err := requireRetention(markerRef.RetainUntil, state.Committed.Commit.RetainUntil, "commit marker"); err != nil {
+		return Manifest{}, err
+	}
+	var marker commitMarker
+	if err := json.Unmarshal(markerBytes, &marker); err != nil {
+		return Manifest{}, fmt.Errorf("decode commit marker: %w", err)
+	}
+	if marker.SchemaVersion != 1 || marker.PartitionID != state.PartitionID || marker.Region != state.Region ||
+		marker.Partition != state.PartitionDate || marker.AttemptID != state.Committed.AttemptID ||
+		marker.Generation != state.CommittedGeneration || marker.FencingToken != state.Committed.FencingToken ||
+		!sameObjectVersion(marker.Manifest, state.Committed.Manifest) || marker.ManifestSHA256 != state.Committed.ManifestSHA256 {
+		return Manifest{}, errors.New("commit marker does not match authoritative state")
+	}
+
+	manifestBytes, manifestRef, err := readExactObject(ctx, objects, state.Committed.Manifest, maxArchiveMetadataBytes)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("read exact manifest version: %w", err)
+	}
+	if err := requireRetention(manifestRef.RetainUntil, state.Committed.Manifest.RetainUntil, "manifest"); err != nil {
+		return Manifest{}, err
+	}
+	if sha256Hex(manifestBytes) != state.Committed.ManifestSHA256 {
+		return Manifest{}, errors.New("manifest SHA-256 does not match commit decision")
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return Manifest{}, fmt.Errorf("decode manifest: %w", err)
+	}
+	if !manifest.Verified || manifest.SchemaVersion != 1 || manifest.PartitionID != state.PartitionID ||
+		manifest.Region != state.Region || manifest.Partition != state.PartitionDate ||
+		manifest.AttemptID != state.Committed.AttemptID || manifest.ArchiveGeneration != state.CommittedGeneration ||
+		manifest.SourceInstance != state.Committed.SourceInstance || manifest.FencingToken != state.Committed.FencingToken ||
+		!manifest.RetainUntil.Equal(state.Committed.Manifest.RetainUntil) || manifest.FileCount != len(manifest.Files) || len(manifest.Files) == 0 {
+		return Manifest{}, errors.New("manifest identity, generation, or file count does not match committed state")
+	}
+	if manifest.RetainUntil.Before(partitionEnd(state.PartitionDate).Add(366 * 24 * time.Hour)) {
+		return Manifest{}, errors.New("manifest retention is shorter than the 366-day archive policy")
+	}
+
+	destination, err = filepath.Abs(destination)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("resolve restore destination: %w", err)
+	}
+	parent := filepath.Dir(destination)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return Manifest{}, fmt.Errorf("create restore parent directory: %w", err)
+	}
+	if _, err := os.Lstat(destination); err == nil {
+		return Manifest{}, errors.New("restore destination already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, fmt.Errorf("inspect restore destination: %w", err)
+	}
+	stage, err := os.MkdirTemp(parent, ".logvault-restore-*")
+	if err != nil {
+		return Manifest{}, fmt.Errorf("create restore staging directory: %w", err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+
+	prefix := objectPrefix(state.PartitionDate, state.Committed.AttemptID) + "data/"
+	seen := make(map[string]struct{}, len(manifest.Files))
+	for _, entry := range manifest.Files {
+		relative, err := restoreRelativePath(entry.Key, prefix)
+		if err != nil {
+			return Manifest{}, err
+		}
+		if _, exists := seen[relative]; exists {
+			return Manifest{}, fmt.Errorf("manifest contains duplicate restore path %q", relative)
+		}
+		seen[relative] = struct{}{}
+		if entry.VersionID == "" || entry.Size < 0 || !isSHA256(entry.SHA256) {
+			return Manifest{}, fmt.Errorf("manifest has invalid object reference for %q", entry.Key)
+		}
+		if entry.RetainUntil.Before(manifest.RetainUntil) {
+			return Manifest{}, fmt.Errorf("manifest retention for %q is shorter than the archive retention policy", entry.Key)
+		}
+
+		body, actual, err := objects.Get(ctx, entry.Key, entry.VersionID)
+		if err != nil {
+			return Manifest{}, fmt.Errorf("read data object %q version %q: %w", entry.Key, entry.VersionID, err)
+		}
+		if actual.Key != entry.Key || actual.VersionID != entry.VersionID || actual.Size != entry.Size {
+			_ = body.Close()
+			return Manifest{}, fmt.Errorf("data object metadata does not match manifest for %q", entry.Key)
+		}
+		if err := requireRetention(actual.RetainUntil, entry.RetainUntil, "data object "+entry.Key); err != nil {
+			_ = body.Close()
+			return Manifest{}, err
+		}
+
+		path := filepath.Join(stage, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			_ = body.Close()
+			return Manifest{}, fmt.Errorf("create restore path for %q: %w", entry.Key, err)
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			_ = body.Close()
+			return Manifest{}, fmt.Errorf("create restored file for %q: %w", entry.Key, err)
+		}
+		hash := sha256.New()
+		written, copyErr := io.Copy(io.MultiWriter(file, hash), body)
+		bodyErr := body.Close()
+		fileErr := file.Close()
+		if copyErr != nil || bodyErr != nil || fileErr != nil {
+			return Manifest{}, errors.Join(copyErr, bodyErr, fileErr)
+		}
+		if written != entry.Size || hex.EncodeToString(hash.Sum(nil)) != entry.SHA256 {
+			return Manifest{}, fmt.Errorf("downloaded object failed size or SHA-256 verification: %q", entry.Key)
+		}
+	}
+
+	if err := os.Rename(stage, destination); err != nil {
+		return Manifest{}, fmt.Errorf("publish verified restore directory: %w", err)
+	}
+	published = true
+	return manifest, nil
+}
+
+func readExactObject(ctx context.Context, objects ObjectStore, expected ObjectRef, maxBytes int64) ([]byte, ObjectRef, error) {
+	body, actual, err := objects.Get(ctx, expected.Key, expected.VersionID)
+	if err != nil {
+		return nil, ObjectRef{}, err
+	}
+	defer body.Close()
+	if actual.Bucket != expected.Bucket || actual.Key != expected.Key || actual.VersionID != expected.VersionID || actual.Size < 0 || actual.Size > maxBytes {
+		return nil, ObjectRef{}, errors.New("object metadata does not match expected version or size limit")
+	}
+	if actual.Size != expected.Size {
+		return nil, ObjectRef{}, errors.New("object size does not match committed reference")
+	}
+	content, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, ObjectRef{}, err
+	}
+	if int64(len(content)) > maxBytes || int64(len(content)) != actual.Size {
+		return nil, ObjectRef{}, errors.New("object body size exceeds metadata or safety limit")
+	}
+	if expected.SHA256 != "" && sha256Hex(content) != expected.SHA256 {
+		return nil, ObjectRef{}, errors.New("object body SHA-256 does not match committed reference")
+	}
+	return content, actual, nil
+}
+
+func restoreRelativePath(key, prefix string) (string, error) {
+	if !strings.HasPrefix(key, prefix) {
+		return "", fmt.Errorf("manifest object key %q is outside the committed attempt prefix", key)
+	}
+	relative := strings.TrimPrefix(key, prefix)
+	if relative == "" || strings.Contains(relative, "\\") || strings.HasPrefix(relative, "/") {
+		return "", fmt.Errorf("manifest object key %q has an unsafe relative path", key)
+	}
+	for _, segment := range strings.Split(relative, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", fmt.Errorf("manifest object key %q has an unsafe path segment", key)
+		}
+	}
+	return relative, nil
+}
+
+func requireRetention(actual, expected time.Time, label string) error {
+	if actual.IsZero() || actual.Before(expected) {
+		return fmt.Errorf("%s Object Lock retention is missing or earlier than the committed reference", label)
+	}
+	return nil
+}
+
+func sameObjectVersion(a, b ObjectRef) bool {
+	return a.Bucket == b.Bucket && a.Key == b.Key && a.VersionID == b.VersionID && a.Size == b.Size &&
+		a.SHA256 == b.SHA256 && a.RetainUntil.Equal(b.RetainUntil)
+}
+
+func isSHA256(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size
+}

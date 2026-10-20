@@ -18,6 +18,8 @@
 
 快照文件通过 multipart 分片上传，分区状态持久化 Upload ID 和分片进度。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率，设为 `0` 表示不限速；同一实例的上传共享限速器，但多进程或多副本的总速率不会被该设置全局约束。该配置也不限制本地快照读取或 SHA-256 计算；这些资源限制仍需单独实现和验收。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
 
+`archive.DownloadCommittedArchive` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；该函数不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。兼容版本下的实际装载步骤和面向运维的恢复命令仍待实现。
+
 Docker MinIO 初始化、Bucket 权限和 S3 集成测试步骤见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需实现独立采集账本及迟到数据证明、部署 Controller 和配置、明确多副本全局限速策略，并提供完整恢复命令与数值化 RPO/RTO 验收。不能把本地 MinIO 测试视为生产验收。
 
 ---
