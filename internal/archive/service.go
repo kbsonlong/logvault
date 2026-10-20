@@ -1,0 +1,659 @@
+package archive
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+type CompletenessProof struct {
+	LedgerRef string
+	Verified  bool
+}
+
+// CompletenessVerifier must compare the selected VictoriaLogs source against
+// an independent collector ledger. File checksums alone do not prove ingestion
+// completeness.
+type CompletenessVerifier interface {
+	Verify(ctx context.Context, partitionDate, sourceInstance string) (CompletenessProof, error)
+}
+
+type Config struct {
+	Region           string
+	SourceInstance   string
+	SnapshotRoot     string
+	RetentionDays    int
+	UploadPartSize   int64
+	AllowReplacement bool
+	Clock            func() time.Time
+}
+
+const (
+	minS3UploadPartSize int64 = 5 << 20
+	maxS3UploadPartSize int64 = 5 << 30
+)
+
+type Service struct {
+	Config       Config
+	Source       SnapshotSource
+	Objects      ObjectStore
+	States       StateStore
+	Leases       LeaseManager
+	Completeness CompletenessVerifier
+}
+
+func (s *Service) Archive(ctx context.Context, partitionDate string) (State, error) {
+	if err := s.validate(partitionDate); err != nil {
+		return State{}, err
+	}
+	partitionID := s.Config.Region + "/" + partitionDate
+	attemptID, err := randomID()
+	if err != nil {
+		return State{}, err
+	}
+	lease, err := s.Leases.Acquire(ctx, partitionID)
+	if err != nil {
+		return State{}, fmt.Errorf("acquire partition lease: %w", err)
+	}
+	defer func() { _ = lease.Release(context.Background()) }()
+	leaseCtx, cancelLeaseCtx := context.WithCancel(ctx)
+	stopLeaseWatch := context.AfterFunc(lease.Context(), cancelLeaseCtx)
+	defer func() {
+		stopLeaseWatch()
+		cancelLeaseCtx()
+	}()
+	ctx = leaseCtx
+
+	// A routine retry must not mutate the authoritative committed state just
+	// to discover that this partition is already complete. A pending commit is
+	// different: the next holder must finish that durable decision first.
+	if existing, _, loadErr := s.States.Load(ctx, partitionID); loadErr == nil {
+		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil && !s.Config.AllowReplacement {
+			return existing, ErrAlreadyCommitted
+		}
+	} else if !errors.Is(loadErr, ErrNotFound) {
+		return State{}, loadErr
+	}
+
+	state, etag, err := s.loadOrCreate(ctx, partitionID, partitionDate, attemptID, lease.FenceToken())
+	if err != nil {
+		return State{}, err
+	}
+	if state.PendingCommit != nil {
+		committed, recoverErr := s.recoverCommit(ctx, state, etag)
+		if recoverErr != nil {
+			return committed, recoverErr
+		}
+		return s.cleanupSnapshots(ctx, committed)
+	}
+	if state.CommittedGeneration > 0 && !s.Config.AllowReplacement {
+		return State{}, ErrAlreadyCommitted
+	}
+
+	proof, err := s.Completeness.Verify(ctx, partitionDate, s.Config.SourceInstance)
+	if err != nil {
+		return s.fail(ctx, state, etag, fmt.Errorf("verify source completeness: %w", err))
+	}
+	if !proof.Verified || proof.LedgerRef == "" {
+		return s.fail(ctx, state, etag, errors.New("completeness verifier returned no verified ledger proof"))
+	}
+
+	// A failed attempt keeps its snapshot until a commit exists. Reuse those
+	// exact files on retry so multipart checkpoints still refer to the same
+	// bytes and the source does not need to manufacture another snapshot.
+	snapshotPaths := append([]string(nil), state.SnapshotPaths...)
+	if len(snapshotPaths) == 0 {
+		snapshotPaths, err = s.Source.CreateSnapshot(ctx, partitionDate)
+		if err != nil {
+			return s.fail(ctx, state, etag, fmt.Errorf("create VictoriaLogs snapshot: %w", err))
+		}
+	}
+	if len(snapshotPaths) == 0 {
+		return s.fail(ctx, state, etag, errors.New("VictoriaLogs returned no snapshot paths"))
+	}
+
+	state.SnapshotPaths = append([]string(nil), snapshotPaths...)
+	state.Status = StatusSnapshotted
+	state.UpdatedAt = s.now()
+	etag, err = s.States.CompareAndSwap(ctx, state, etag)
+	if err != nil {
+		return State{}, fmt.Errorf("record snapshot state: %w", err)
+	}
+
+	state.Status = StatusUploading
+	state.UpdatedAt = s.now()
+	etag, err = s.States.CompareAndSwap(ctx, state, etag)
+	if err != nil {
+		return State{}, fmt.Errorf("record upload attempt: %w", err)
+	}
+
+	archiveGeneration := state.CommittedGeneration + 1
+	retainUntil := partitionEnd(partitionDate).Add(time.Duration(s.Config.RetentionDays) * 24 * time.Hour)
+	manifest := Manifest{
+		SchemaVersion: 1, Project: "LogVault", Region: s.Config.Region,
+		Partition: partitionDate, PartitionID: partitionID,
+		SourceInstance: s.Config.SourceInstance, AttemptID: attemptID,
+		ArchiveGeneration: archiveGeneration, FencingToken: state.FencingToken,
+		SourceLedgerRef: proof.LedgerRef, RetainUntil: retainUntil,
+		Files: []FileEntry{}, CreatedAt: s.now(),
+	}
+	for snapshotIndex, snapshotPath := range snapshotPaths {
+		files, walkErr := s.snapshotFiles(snapshotPath)
+		if walkErr != nil {
+			return s.fail(ctx, state, etag, walkErr)
+		}
+		for _, file := range files {
+			fileKey := fmt.Sprintf("snapshot-%04d/%s", snapshotIndex, file.key)
+			ref, putErr := s.uploadFile(ctx, partitionDate, attemptID, retainUntil, fileKey, file, &state, &etag)
+			if putErr != nil {
+				return s.fail(ctx, state, etag, putErr)
+			}
+			manifest.Files = append(manifest.Files, FileEntry{
+				Key: ref.Key, Size: ref.Size, SHA256: ref.SHA256,
+				VersionID: ref.VersionID, RetainUntil: ref.RetainUntil,
+			})
+		}
+	}
+	sort.Slice(manifest.Files, func(i, j int) bool { return manifest.Files[i].Key < manifest.Files[j].Key })
+	if len(manifest.Files) == 0 {
+		return s.fail(ctx, state, etag, errors.New("snapshot contains no regular files"))
+	}
+	manifest.FileCount = len(manifest.Files)
+	manifest.Verified = true
+	state.Status = StatusVerified
+	state.UpdatedAt = s.now()
+	etag, err = s.States.CompareAndSwap(ctx, state, etag)
+	if err != nil {
+		return State{}, fmt.Errorf("record verified archive: %w", err)
+	}
+
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		return State{}, fmt.Errorf("encode manifest: %w", err)
+	}
+	manifestKey := objectPrefix(partitionDate, attemptID) + "manifest.json"
+	manifestRef, err := s.putImmutable(ctx, manifestKey, manifestBytes, retainUntil)
+	if err != nil {
+		return s.fail(ctx, state, etag, fmt.Errorf("upload manifest: %w", err))
+	}
+	state.Status = StatusUploaded
+	state.UpdatedAt = s.now()
+	etag, err = s.States.CompareAndSwap(ctx, state, etag)
+	if err != nil {
+		return State{}, fmt.Errorf("record uploaded archive: %w", err)
+	}
+
+	manifestHash := sha256Hex(manifestBytes)
+	state.PendingCommit = &CommitRef{
+		AttemptID: attemptID, ArchiveGeneration: archiveGeneration,
+		FencingToken: state.FencingToken, Manifest: manifestRef,
+		ManifestSHA256: manifestHash, SourceInstance: s.Config.SourceInstance,
+		DecidedAt: s.now(),
+	}
+	state.Status = StatusCommitDecided
+	state.UpdatedAt = s.now()
+	etag, err = s.States.CompareAndSwap(ctx, state, etag)
+	if err != nil {
+		return State{}, fmt.Errorf("decide archive commit: %w", err)
+	}
+	committed, err := s.recoverCommit(ctx, state, etag)
+	if err != nil {
+		return committed, err
+	}
+	return s.cleanupSnapshots(ctx, committed)
+}
+
+func (s *Service) recoverCommit(ctx context.Context, state State, etag string) (State, error) {
+	pending := state.PendingCommit
+	if pending == nil {
+		return state, errors.New("no pending commit to recover")
+	}
+	markerKey := objectPrefix(state.PartitionDate, pending.AttemptID) + "commit.json"
+	marker, err := json.Marshal(struct {
+		SchemaVersion  int       `json:"schema_version"`
+		PartitionID    string    `json:"partition_id"`
+		Region         string    `json:"region"`
+		Partition      string    `json:"partition"`
+		AttemptID      string    `json:"attempt_id"`
+		Generation     int64     `json:"archive_generation"`
+		FencingToken   int64     `json:"fencing_token"`
+		Manifest       ObjectRef `json:"manifest"`
+		ManifestSHA256 string    `json:"manifest_sha256"`
+	}{1, state.PartitionID, state.Region, state.PartitionDate, pending.AttemptID, pending.ArchiveGeneration, pending.FencingToken, pending.Manifest, pending.ManifestSHA256})
+	if err != nil {
+		return state, fmt.Errorf("encode commit marker: %w", err)
+	}
+	markerRef, err := s.putImmutable(ctx, markerKey, marker, pending.Manifest.RetainUntil)
+	if errors.Is(err, ErrObjectAlreadyExists) {
+		body, existing, getErr := s.Objects.Get(ctx, markerKey, "")
+		if getErr != nil {
+			return state, fmt.Errorf("read existing commit marker: %w", getErr)
+		}
+		existingBytes, readErr := io.ReadAll(io.LimitReader(body, 1<<20))
+		closeErr := body.Close()
+		if readErr != nil || closeErr != nil {
+			return state, errors.Join(readErr, closeErr)
+		}
+		if !bytes.Equal(existingBytes, marker) {
+			return state, errors.New("existing commit marker does not match pending commit")
+		}
+		markerRef = existing
+		err = nil
+	}
+	if err != nil {
+		return state, fmt.Errorf("write commit marker: %w", err)
+	}
+	pending.Commit = markerRef
+	state.CommittedGeneration = pending.ArchiveGeneration
+	state.Committed = pending
+	state.PendingCommit = nil
+	state.Status = StatusCommitted
+	state.CleanupStatus = CleanupPending
+	state.UpdatedAt = s.now()
+	if _, err := s.States.CompareAndSwap(ctx, state, etag); err != nil {
+		return state, fmt.Errorf("publish committed generation: %w", err)
+	}
+	return state, nil
+}
+
+func (s *Service) cleanupSnapshots(ctx context.Context, state State) (State, error) {
+	if len(state.SnapshotPaths) == 0 {
+		return state, nil
+	}
+	cleanupErr := error(nil)
+	remaining := make([]string, 0, len(state.SnapshotPaths))
+	for _, snapshotPath := range state.SnapshotPaths {
+		if err := s.Source.DeleteSnapshot(ctx, snapshotPath); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("delete VictoriaLogs snapshot: %w", err))
+			remaining = append(remaining, snapshotPath)
+		}
+	}
+	state.SnapshotPaths = remaining
+	state.CleanupStatus = CleanupSucceeded
+	if cleanupErr != nil {
+		state.CleanupStatus = CleanupFailed
+	}
+	state.UpdatedAt = s.now()
+	current, etag, err := s.States.Load(ctx, state.PartitionID)
+	if err != nil {
+		return state, errors.Join(cleanupErr, fmt.Errorf("load state after snapshot cleanup: %w", err))
+	}
+	current.CleanupStatus = state.CleanupStatus
+	current.SnapshotPaths = state.SnapshotPaths
+	current.UpdatedAt = s.now()
+	if _, err := s.States.CompareAndSwap(ctx, current, etag); err != nil {
+		return state, errors.Join(cleanupErr, fmt.Errorf("persist snapshot cleanup status: %w", err))
+	}
+	current.CleanupStatus = state.CleanupStatus
+	current.SnapshotPaths = state.SnapshotPaths
+	return current, cleanupErr
+}
+
+type localFile struct {
+	path string
+	key  string
+	info os.FileInfo
+}
+
+func (s *Service) snapshotFiles(snapshotPath string) ([]localFile, error) {
+	root, err := filepath.Abs(s.Config.SnapshotRoot)
+	if err != nil {
+		return nil, err
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve snapshot root: %w", err)
+	}
+	resolvedPath, err := filepath.EvalSymlinks(snapshotPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve snapshot path: %w", err)
+	}
+	if !within(resolvedRoot, resolvedPath) {
+		return nil, errors.New("snapshot path escapes configured storage root")
+	}
+	var result []localFile
+	err = filepath.WalkDir(resolvedPath, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("snapshot contains symlink: %s", entry.Name())
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("snapshot contains non-regular file: %s", entry.Name())
+		}
+		rel, relErr := filepath.Rel(resolvedPath, path)
+		if relErr != nil {
+			return relErr
+		}
+		result = append(result, localFile{path: path, key: filepath.ToSlash(rel), info: info})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk snapshot: %w", err)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].key < result[j].key })
+	return result, nil
+}
+
+func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID string, retainUntil time.Time, fileKey string, file localFile, state *State, etag *string) (ObjectRef, error) {
+	input, err := os.Open(file.path)
+	if err != nil {
+		return ObjectRef{}, err
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, input); err != nil {
+		_ = input.Close()
+		return ObjectRef{}, fmt.Errorf("hash snapshot file %s: %w", file.key, err)
+	}
+	if err := input.Close(); err != nil {
+		return ObjectRef{}, err
+	}
+	digest := hex.EncodeToString(hash.Sum(nil))
+	key := objectPrefix(partitionDate, attemptID) + "data/" + fileKey
+	if resumable, ok := s.Objects.(ResumableObjectStore); ok && file.info.Size() > 0 {
+		return s.uploadMultipart(ctx, resumable, key, fileKey, file.path, file.info.Size(), digest, retainUntil, state, etag)
+	}
+	input, err = os.Open(file.path)
+	if err != nil {
+		return ObjectRef{}, err
+	}
+	ref, putErr := s.Objects.PutImmutable(ctx, key, input, file.info.Size(), digest, retainUntil)
+	closeErr := input.Close()
+	if putErr != nil {
+		return ObjectRef{}, fmt.Errorf("upload %s: %w", file.key, putErr)
+	}
+	if closeErr != nil {
+		return ObjectRef{}, closeErr
+	}
+	ref.SHA256 = digest
+	body, actual, err := s.Objects.Get(ctx, ref.Key, ref.VersionID)
+	if err != nil {
+		return ObjectRef{}, fmt.Errorf("read uploaded object version %s: %w", ref.Key, err)
+	}
+	defer body.Close()
+	remoteHash := sha256.New()
+	if _, err := io.Copy(remoteHash, body); err != nil {
+		return ObjectRef{}, fmt.Errorf("verify uploaded object %s: %w", ref.Key, err)
+	}
+	if hex.EncodeToString(remoteHash.Sum(nil)) != ref.SHA256 || actual.Size != ref.Size {
+		return ObjectRef{}, fmt.Errorf("uploaded object verification failed: %s", ref.Key)
+	}
+	return ref, nil
+}
+
+func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStore, key, checkpointKey, path string, size int64, digest string, retainUntil time.Time, state *State, etag *string) (ObjectRef, error) {
+	checkpoint, exists := state.Uploads[checkpointKey]
+	if exists && (checkpoint.Size != size || checkpoint.SHA256 != digest || !checkpoint.RetainUntil.Equal(retainUntil)) {
+		// The snapshot changed since the interrupted upload. Keep the incomplete
+		// old MPU isolated and start a new immutable key under this attempt.
+		delete(state.Uploads, checkpointKey)
+		if _, err := s.persistState(ctx, state, etag); err != nil {
+			return ObjectRef{}, fmt.Errorf("discard stale upload checkpoint: %w", err)
+		}
+		exists = false
+	}
+	if !exists {
+		checkpoint = MultipartCheckpoint{
+			Key: key, Size: size, PartSize: s.uploadPartSize(),
+			SHA256: digest, RetainUntil: retainUntil,
+		}
+		var err error
+		checkpoint, err = store.BeginMultipart(ctx, checkpoint)
+		if err != nil {
+			return ObjectRef{}, fmt.Errorf("begin multipart upload %s: %w", key, err)
+		}
+		if state.Uploads == nil {
+			state.Uploads = make(map[string]MultipartCheckpoint)
+		}
+		state.Uploads[checkpointKey] = checkpoint
+		if _, err := s.persistState(ctx, state, etag); err != nil {
+			return ObjectRef{}, fmt.Errorf("persist multipart upload ID: %w", err)
+		}
+	} else {
+		var err error
+		checkpoint, err = store.ListMultipartParts(ctx, checkpoint)
+		if errors.Is(err, ErrMultipartUploadNotFound) {
+			// A crash may happen after S3 completes the MPU but before the state
+			// CAS removes its checkpoint. Accept only the exact expected object.
+			body, ref, getErr := s.Objects.Get(ctx, checkpoint.Key, "")
+			if getErr == nil {
+				actualHash := sha256.New()
+				_, copyErr := io.Copy(actualHash, body)
+				closeErr := body.Close()
+				if copyErr != nil || closeErr != nil {
+					return ObjectRef{}, errors.Join(copyErr, closeErr)
+				}
+				if ref.Size == size && hex.EncodeToString(actualHash.Sum(nil)) == digest {
+					delete(state.Uploads, checkpointKey)
+					if _, persistErr := s.persistState(ctx, state, etag); persistErr != nil {
+						return ObjectRef{}, fmt.Errorf("persist completed multipart upload: %w", persistErr)
+					}
+					ref.SHA256 = digest
+					return ref, nil
+				}
+			}
+			return ObjectRef{}, fmt.Errorf("multipart upload disappeared and completed object could not be verified: %w", err)
+		}
+		if err != nil {
+			return ObjectRef{}, fmt.Errorf("list multipart parts %s: %w", key, err)
+		}
+		state.Uploads[checkpointKey] = checkpoint
+		if _, err := s.persistState(ctx, state, etag); err != nil {
+			return ObjectRef{}, fmt.Errorf("reconcile multipart part list: %w", err)
+		}
+	}
+
+	partCount := (size + checkpoint.PartSize - 1) / checkpoint.PartSize
+	if partCount <= 0 || partCount > 10000 {
+		return ObjectRef{}, fmt.Errorf("multipart upload has invalid part count %d", partCount)
+	}
+	completed := make(map[int32]MultipartPart, len(checkpoint.Parts))
+	for _, part := range checkpoint.Parts {
+		completed[part.Number] = part
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ObjectRef{}, err
+	}
+	defer file.Close()
+	for number := int32(1); number <= int32(partCount); number++ {
+		offset := int64(number-1) * checkpoint.PartSize
+		partSize := min64(checkpoint.PartSize, size-offset)
+		if part, ok := completed[number]; ok && part.Size == partSize && part.ETag != "" {
+			continue
+		}
+		part, err := store.UploadMultipartPart(ctx, checkpoint, number, io.NewSectionReader(file, offset, partSize), partSize)
+		if err != nil {
+			return ObjectRef{}, fmt.Errorf("upload multipart part %d for %s: %w", number, path, err)
+		}
+		completed[number] = part
+		checkpoint.Parts = checkpoint.Parts[:0]
+		for _, uploaded := range completed {
+			checkpoint.Parts = append(checkpoint.Parts, uploaded)
+		}
+		sort.Slice(checkpoint.Parts, func(i, j int) bool { return checkpoint.Parts[i].Number < checkpoint.Parts[j].Number })
+		state.Uploads[checkpointKey] = checkpoint
+		if _, err := s.persistState(ctx, state, etag); err != nil {
+			return ObjectRef{}, fmt.Errorf("persist multipart part %d: %w", number, err)
+		}
+	}
+
+	ref, err := store.CompleteMultipart(ctx, checkpoint)
+	if err != nil {
+		return ObjectRef{}, fmt.Errorf("complete multipart upload %s: %w", checkpoint.Key, err)
+	}
+	body, actual, err := s.Objects.Get(ctx, ref.Key, ref.VersionID)
+	if err != nil {
+		return ObjectRef{}, fmt.Errorf("read completed object version %s: %w", ref.Key, err)
+	}
+	remoteHash := sha256.New()
+	_, copyErr := io.Copy(remoteHash, body)
+	closeErr := body.Close()
+	if copyErr != nil || closeErr != nil {
+		return ObjectRef{}, errors.Join(copyErr, closeErr)
+	}
+	if actual.Size != size || hex.EncodeToString(remoteHash.Sum(nil)) != digest {
+		return ObjectRef{}, fmt.Errorf("completed multipart object verification failed: %s", ref.Key)
+	}
+	delete(state.Uploads, checkpointKey)
+	if _, err := s.persistState(ctx, state, etag); err != nil {
+		return ObjectRef{}, fmt.Errorf("persist completed multipart upload: %w", err)
+	}
+	ref.SHA256 = digest
+	return ref, nil
+}
+
+func (s *Service) persistState(ctx context.Context, state *State, etag *string) (string, error) {
+	state.UpdatedAt = s.now()
+	next, err := s.States.CompareAndSwap(ctx, *state, *etag)
+	if err != nil {
+		return "", err
+	}
+	*etag = next
+	return next, nil
+}
+
+func (s *Service) uploadPartSize() int64 {
+	if s.Config.UploadPartSize > 0 {
+		return s.Config.UploadPartSize
+	}
+	return 8 << 20
+}
+
+func (s *Service) putImmutable(ctx context.Context, key string, data []byte, retainUntil time.Time) (ObjectRef, error) {
+	ref, err := s.Objects.PutImmutable(ctx, key, bytes.NewReader(data), int64(len(data)), sha256Hex(data), retainUntil)
+	if err != nil {
+		if errors.Is(err, ErrObjectAlreadyExists) {
+			return ObjectRef{}, err
+		}
+		return ObjectRef{}, err
+	}
+	return ref, nil
+}
+
+var ErrObjectAlreadyExists = errors.New("immutable archive object already exists")
+
+func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, attemptID string, leaseToken int64) (State, string, error) {
+	state, etag, err := s.States.Load(ctx, partitionID)
+	if err == nil {
+		state.ActiveAttemptID = attemptID
+		state.FencingToken++
+		if leaseToken > state.FencingToken {
+			state.FencingToken = leaseToken
+		}
+		state.Status = StatusLocked
+		state.UpdatedAt = s.now()
+		newETag, swapErr := s.States.CompareAndSwap(ctx, state, etag)
+		return state, newETag, swapErr
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return State{}, "", err
+	}
+	state = State{
+		SchemaVersion: 1, PartitionID: partitionID, Region: s.Config.Region,
+		PartitionDate: partitionDate, Status: StatusLocked,
+		ActiveAttemptID: attemptID, FencingToken: max64(1, leaseToken),
+		UpdatedAt: s.now(),
+	}
+	etag, err = s.States.Create(ctx, state)
+	if err != nil {
+		return State{}, "", err
+	}
+	return state, etag, nil
+}
+
+func (s *Service) fail(ctx context.Context, state State, etag string, cause error) (State, error) {
+	state.Status = StatusFailed
+	state.UpdatedAt = s.now()
+	if _, err := s.States.CompareAndSwap(ctx, state, etag); err != nil {
+		return state, errors.Join(cause, fmt.Errorf("persist failure state: %w", err))
+	}
+	return state, cause
+}
+
+func (s *Service) validate(date string) error {
+	if s.Config.Region == "" || s.Config.SourceInstance == "" || s.Config.SnapshotRoot == "" {
+		return errors.New("region, source instance and snapshot root are required")
+	}
+	if s.Source == nil || s.Objects == nil || s.States == nil || s.Leases == nil || s.Completeness == nil {
+		return errors.New("snapshot source, object store, state store, lease manager and completeness verifier are required")
+	}
+	if s.Config.RetentionDays < 366 {
+		return errors.New("retention must be at least 366 days")
+	}
+	if s.Config.UploadPartSize != 0 && (s.Config.UploadPartSize < minS3UploadPartSize || s.Config.UploadPartSize > maxS3UploadPartSize) {
+		return fmt.Errorf("multipart part size must be between %d and %d bytes", minS3UploadPartSize, maxS3UploadPartSize)
+	}
+	parsed, err := time.Parse("20060102", date)
+	if err != nil || parsed.Format("20060102") != date {
+		return errors.New("partition date must be a valid UTC YYYYMMDD date")
+	}
+	return nil
+}
+
+func (s *Service) now() time.Time {
+	if s.Config.Clock != nil {
+		return s.Config.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func partitionEnd(date string) time.Time {
+	parsed, _ := time.Parse("20060102", date)
+	return parsed.UTC().Add(24 * time.Hour)
+}
+
+func objectPrefix(date, attemptID string) string {
+	return "partition=" + date + "/attempt=" + attemptID + "/"
+}
+
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func randomID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}

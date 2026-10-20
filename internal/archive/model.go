@@ -1,0 +1,163 @@
+package archive
+
+import (
+	"context"
+	"errors"
+	"io"
+	"time"
+)
+
+var (
+	ErrNotFound                = errors.New("archive state not found")
+	ErrConflict                = errors.New("archive state conflict")
+	ErrAlreadyCommitted        = errors.New("partition already has a committed archive")
+	ErrMultipartUploadNotFound = errors.New("multipart upload not found")
+)
+
+type Status string
+
+const (
+	StatusPending             Status = "PENDING"
+	StatusLocked              Status = "LOCKED"
+	StatusSnapshotted         Status = "SNAPSHOTTED"
+	StatusUploading           Status = "UPLOADING"
+	StatusUploaded            Status = "UPLOADED"
+	StatusVerified            Status = "VERIFIED"
+	StatusCommitDecided       Status = "COMMIT_DECIDED"
+	StatusCommitted           Status = "COMMITTED"
+	StatusNeedsReconciliation Status = "NEEDS_RECONCILIATION"
+	StatusFailed              Status = "FAILED"
+)
+
+type CleanupStatus string
+
+const (
+	CleanupPending   CleanupStatus = "PENDING"
+	CleanupSucceeded CleanupStatus = "SUCCEEDED"
+	CleanupFailed    CleanupStatus = "FAILED"
+)
+
+// State is the durable per-partition record. CAS must be implemented by the
+// state store; a Lease alone is not a commit fence.
+type State struct {
+	SchemaVersion       int                            `json:"schema_version"`
+	PartitionID         string                         `json:"partition_id"`
+	Region              string                         `json:"region"`
+	PartitionDate       string                         `json:"partition_date"`
+	Status              Status                         `json:"status"`
+	ActiveAttemptID     string                         `json:"active_attempt_id,omitempty"`
+	FencingToken        int64                          `json:"fencing_token"`
+	CommittedGeneration int64                          `json:"committed_generation"`
+	Committed           *CommitRef                     `json:"committed,omitempty"`
+	PendingCommit       *CommitRef                     `json:"pending_commit,omitempty"`
+	Uploads             map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
+	SnapshotPaths       []string                       `json:"snapshot_paths,omitempty"`
+	CleanupStatus       CleanupStatus                  `json:"cleanup_status,omitempty"`
+	UpdatedAt           time.Time                      `json:"updated_at"`
+}
+
+type CommitRef struct {
+	AttemptID         string    `json:"attempt_id"`
+	ArchiveGeneration int64     `json:"archive_generation"`
+	FencingToken      int64     `json:"fencing_token"`
+	Manifest          ObjectRef `json:"manifest"`
+	Commit            ObjectRef `json:"commit,omitempty"`
+	ManifestSHA256    string    `json:"manifest_sha256"`
+	SourceInstance    string    `json:"source_instance"`
+	DecidedAt         time.Time `json:"decided_at"`
+}
+
+type ObjectRef struct {
+	Bucket      string    `json:"bucket"`
+	Key         string    `json:"key"`
+	VersionID   string    `json:"version_id"`
+	ETag        string    `json:"etag,omitempty"`
+	Size        int64     `json:"size"`
+	SHA256      string    `json:"sha256"`
+	RetainUntil time.Time `json:"retain_until"`
+}
+
+// MultipartCheckpoint is durable progress for one snapshot file. S3 remains
+// authoritative for uploaded parts; ListMultipartParts reconciles a part
+// accepted just before a process crash.
+type MultipartCheckpoint struct {
+	Bucket      string          `json:"bucket"`
+	Key         string          `json:"key"`
+	UploadID    string          `json:"upload_id"`
+	Size        int64           `json:"size"`
+	PartSize    int64           `json:"part_size"`
+	SHA256      string          `json:"sha256"`
+	RetainUntil time.Time       `json:"retain_until"`
+	Parts       []MultipartPart `json:"parts,omitempty"`
+}
+
+type MultipartPart struct {
+	Number         int32  `json:"number"`
+	ETag           string `json:"etag"`
+	ChecksumSHA256 string `json:"checksum_sha256"`
+	Size           int64  `json:"size"`
+}
+
+type FileEntry struct {
+	Key         string    `json:"key"`
+	Size        int64     `json:"size"`
+	SHA256      string    `json:"sha256"`
+	VersionID   string    `json:"version_id"`
+	RetainUntil time.Time `json:"retain_until"`
+}
+
+type Manifest struct {
+	SchemaVersion     int         `json:"schema_version"`
+	Project           string      `json:"project"`
+	Region            string      `json:"region"`
+	Partition         string      `json:"partition"`
+	PartitionID       string      `json:"partition_id"`
+	SourceInstance    string      `json:"source_instance"`
+	AttemptID         string      `json:"attempt_id"`
+	ArchiveGeneration int64       `json:"archive_generation"`
+	FencingToken      int64       `json:"fencing_token"`
+	SourceLedgerRef   string      `json:"source_ledger_ref,omitempty"`
+	RetainUntil       time.Time   `json:"retain_until"`
+	FileCount         int         `json:"file_count"`
+	Files             []FileEntry `json:"files"`
+	Verified          bool        `json:"verified"`
+	CreatedAt         time.Time   `json:"created_at"`
+}
+
+type ArchiveLease interface {
+	Context() context.Context
+	Renew(ctx context.Context) error
+	Release(ctx context.Context) error
+	Identity() string
+	FenceToken() int64
+}
+
+type LeaseManager interface {
+	Acquire(ctx context.Context, partitionID string) (ArchiveLease, error)
+}
+
+type StateStore interface {
+	Load(ctx context.Context, partitionID string) (State, string, error)
+	Create(ctx context.Context, state State) (string, error)
+	CompareAndSwap(ctx context.Context, state State, etag string) (string, error)
+}
+
+type ObjectStore interface {
+	PutImmutable(ctx context.Context, key string, body io.Reader, size int64, sha256Hex string, retainUntil time.Time) (ObjectRef, error)
+	Get(ctx context.Context, key, versionID string) (io.ReadCloser, ObjectRef, error)
+}
+
+// ResumableObjectStore adds multipart operations for snapshot files. The
+// archive service persists each returned part in State.Uploads after upload.
+type ResumableObjectStore interface {
+	BeginMultipart(ctx context.Context, checkpoint MultipartCheckpoint) (MultipartCheckpoint, error)
+	ListMultipartParts(ctx context.Context, checkpoint MultipartCheckpoint) (MultipartCheckpoint, error)
+	UploadMultipartPart(ctx context.Context, checkpoint MultipartCheckpoint, number int32, body io.Reader, size int64) (MultipartPart, error)
+	CompleteMultipart(ctx context.Context, checkpoint MultipartCheckpoint) (ObjectRef, error)
+}
+
+type SnapshotSource interface {
+	CreateSnapshot(ctx context.Context, partitionDate string) ([]string, error)
+	ListSnapshots(ctx context.Context) ([]string, error)
+	DeleteSnapshot(ctx context.Context, snapshotPath string) error
+}
