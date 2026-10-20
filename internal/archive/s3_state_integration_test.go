@@ -4,7 +4,9 @@ package archive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -71,6 +73,93 @@ func TestMinIOStateStoreCAS(t *testing.T) {
 	}
 	if _, err := states.CompareAndSwap(ctx, loaded, etag); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale CAS error = %v, want ErrConflict", err)
+	}
+}
+
+func TestMinIOArchiveEndToEnd(t *testing.T) {
+	endpoint := os.Getenv("LOGVAULT_MINIO_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set LOGVAULT_MINIO_ENDPOINT to run MinIO integration test")
+	}
+	accessKey := firstMinIOEnv("LOGVAULT_MINIO_ACCESS_KEY", "AWS_ACCESS_KEY_ID")
+	secretKey := firstMinIOEnv("LOGVAULT_MINIO_SECRET_KEY", "AWS_SECRET_ACCESS_KEY")
+	if accessKey == "" || secretKey == "" {
+		t.Fatal("MinIO application credentials are required")
+	}
+	archiveBucket := os.Getenv("LOGVAULT_MINIO_BUCKET")
+	if archiveBucket == "" {
+		archiveBucket = "logvault-archive-local"
+	}
+	stateBucket := os.Getenv("LOGVAULT_MINIO_STATE_BUCKET")
+	if stateBucket == "" {
+		stateBucket = "logvault-state-local"
+	}
+	region := minIORegion()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	config := func(bucket string) *s3store.Store {
+		store, err := s3store.New(ctx, s3store.Config{
+			Bucket: bucket, Region: region, Endpoint: endpoint,
+			AccessKeyID: accessKey, SecretAccessKey: secretKey, ForcePathStyle: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	archiveObjects := config(archiveBucket)
+	stateObjects := config(stateBucket)
+	root := t.TempDir()
+	data := make([]byte, minS3UploadPartSize+1)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	source := &testSnapshotSource{root: root, content: data}
+	partitionDate := time.Now().UTC().Add(-48 * time.Hour).Format("20060102")
+	service := &Service{
+		Config: Config{
+			Region:         fmt.Sprintf("integration-%d", time.Now().UnixNano()),
+			SourceInstance: "victoria-logs-a", SnapshotRoot: root, RetentionDays: 366,
+		},
+		Source: source, Objects: S3Objects{Store: archiveObjects},
+		States: S3StateStore{Store: stateObjects},
+		Leases: testLeaseManager{}, Completeness: testCompleteness{},
+	}
+	committed, err := service.Archive(ctx, partitionDate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.Status != StatusCommitted || committed.CommittedGeneration != 1 || committed.Committed == nil || committed.CleanupStatus != CleanupSucceeded {
+		t.Fatalf("unexpected end-to-end archive state: %+v", committed)
+	}
+	state, _, err := service.States.Load(ctx, committed.PartitionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Committed == nil || state.Committed.Commit.VersionID == "" || len(state.Uploads) != 0 {
+		t.Fatalf("authoritative state did not persist final commit: %+v", state)
+	}
+	manifestBody, _, err := service.Objects.Get(ctx, committed.Committed.Manifest.Key, committed.Committed.Manifest.VersionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest Manifest
+	decodeErr := json.NewDecoder(manifestBody).Decode(&manifest)
+	closeErr := manifestBody.Close()
+	if decodeErr != nil || closeErr != nil {
+		t.Fatalf("read manifest: decode=%v close=%v", decodeErr, closeErr)
+	}
+	if !manifest.Verified || manifest.FileCount != 1 || manifest.Files[0].VersionID == "" || manifest.Files[0].Size != int64(len(data)) {
+		t.Fatalf("manifest does not describe uploaded snapshot: %+v", manifest)
+	}
+	for _, ref := range []ObjectRef{committed.Committed.Manifest, committed.Committed.Commit} {
+		head, headErr := archiveObjects.Head(ctx, ref.Key, ref.VersionID)
+		if headErr != nil {
+			t.Fatal(headErr)
+		}
+		if head.RetentionMode != "COMPLIANCE" || head.VersionID != ref.VersionID {
+			t.Fatalf("archive object is not locked at the committed version: %+v", head)
+		}
 	}
 }
 
