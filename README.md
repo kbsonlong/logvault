@@ -12,7 +12,11 @@
 
 ## 代码实现与本地验证
 
-仓库当前实现的是可组合、可本地验证的归档库，不是可直接部署的生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单和提交流程；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新和可恢复 multipart；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。当前 `CompletenessVerifier` 只定义账本验证边界；补档 proof 要提供 `LateDataRef`，代码会检查引用非空并写入 Manifest，但不会验证引用指向的账本内容。生产采集账本及其可信验证适配器尚未实现。
+仓库当前提供可组合、可本地验证的归档库和一个 in-cluster 单分区命令入口，尚不是具备周期调度、重试编排和故障恢复控制面的生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单和提交流程；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新和可恢复 multipart；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消；`cmd/logvault-archive` 组合这些组件并处理一个指定分区。`deploy/archive-worker-rbac.yaml` 提供该命令所需的最小 Lease RBAC 示例。
+
+`internal/ledgerhttp` 已实现账本 HTTP proof 的客户端适配器：它请求 `/v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`，要求响应包含 `schema_version: 1`、匹配请求的 `partition_date` 和 `source_instance`、非空 `ledger_ref` 及 `verified`。HTTPS 为默认要求，仅允许本机回环地址使用 HTTP。该适配器校验响应结构和请求身份绑定，不会证明 `ledger_ref` 指向的内容真实、完整或不可篡改；独立采集账本生产端及其可信性验证仍需建设。迟到数据补档还必须提供 `late_data_ref`，归档库会检查该引用非空并写入 Manifest，但不会核验其目标内容。
+
+`cmd/logvault-archive --partition YYYYMMDD` 是一次性、fail-closed 的 in-cluster 入口，不提供定时调度或多分区编排。它要求 Kubernetes Lease、VictoriaLogs 快照目录、归档与状态 S3 Bucket、账本 proof API 及相关凭据均已配置；当前 RBAC 文件只示范 Lease 权限，不是完整的生产 Deployment、ServiceAccount 身份配置或对象存储策略。生产运行还需补齐周期调度、重试与告警、部署配置、独立账本服务及端到端故障演练。
 
 当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
@@ -20,7 +24,7 @@
 
 `archive.DownloadCommittedArchive` 和 `cmd/logvault-restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。兼容版本下的实际装载、查询验证和恢复演练证据仍待实现。
 
-Docker MinIO 初始化、Bucket 权限和 S3 集成测试步骤见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需实现独立采集账本及迟到数据证明、部署 Controller 和配置、明确多副本全局限速策略，并完成兼容 VictoriaLogs 版本的装载/查询恢复演练与数值化 RPO/RTO 验收。不能把本地 MinIO 测试视为生产验收。
+Docker MinIO 初始化、Bucket 权限和 S3 集成测试步骤见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需建设独立采集账本及可信 proof 生产端，完成周期调度和 Controller 部署，明确多副本全局限速策略，并完成兼容 VictoriaLogs 版本的装载/查询恢复演练与数值化 RPO/RTO 验收。不能把本地 MinIO 测试或单分区命令验证视为生产验收。
 
 ---
 
