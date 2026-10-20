@@ -12,7 +12,7 @@
 
 ## 代码实现与本地验证
 
-仓库当前实现的是可组合、可本地验证的归档库，不是可直接部署的生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单和提交流程；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新和可恢复 multipart；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。当前 `CompletenessVerifier` 只定义账本验证边界，生产采集账本及其适配器尚未实现；现有证明字段也不能单独证明某次补档确由迟到日志触发。
+仓库当前实现的是可组合、可本地验证的归档库，不是可直接部署的生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单和提交流程；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新和可恢复 multipart；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。当前 `CompletenessVerifier` 只定义账本验证边界；补档 proof 要提供 `LateDataRef`，代码会检查引用非空并写入 Manifest，但不会验证引用指向的账本内容。生产采集账本及其可信验证适配器尚未实现。
 
 当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
