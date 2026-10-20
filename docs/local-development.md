@@ -56,6 +56,24 @@ rtk test go test -tags=integration ./internal/s3store/... ./internal/archive/...
 
 The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, and state-store ETag CAS. Because the archive bucket uses Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive state must use the separate `logvault-state-local` bucket with conditional `PutObject` writes; never point `S3StateStore` at the Object Lock archive bucket.
 
+## Download and verify a committed archive
+
+`logvault-restore` reads the authoritative generation from the mutable state bucket, verifies the exact commit marker and manifest versions, then downloads each data object by its recorded version into a new directory. The destination must not already exist. This command prepares a verified snapshot directory; it does not load files into a running VictoriaLogs data directory.
+
+```sh
+LOGVAULT_S3_REGION=us-east-1 \
+LOGVAULT_MINIO_ENDPOINT=http://localhost:9000 \
+LOGVAULT_MINIO_ACCESS_KEY=logvault-local \
+LOGVAULT_MINIO_SECRET_KEY=logvault-local-secret \
+LOGVAULT_MINIO_BUCKET=logvault-archive-local \
+LOGVAULT_MINIO_STATE_BUCKET=logvault-state-local \
+rtk go run ./cmd/logvault-restore \
+  --partition '<archive-region>/YYYYMMDD' \
+  --destination /tmp/logvault-restore-output
+```
+
+Replace the partition placeholder with the exact `region/date` stored by the archive worker and choose a destination path that does not exist. This command only downloads and verifies the snapshot; production recovery still requires loading it with a compatible VictoriaLogs version, querying the recovered partition, and recording the approved RTO evidence.
+
 ## Stop or reset
 
 Stop containers while preserving the local MinIO data:
