@@ -102,7 +102,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return State{}, loadErr
 	}
 
-	state, etag, err := s.loadOrCreate(ctx, partitionID, partitionDate, attemptID, lease.FenceToken())
+	state, etag, attemptID, err := s.loadOrCreate(ctx, partitionID, partitionDate, attemptID, lease.FenceToken())
 	if err != nil {
 		return State{}, err
 	}
@@ -571,9 +571,16 @@ func (s *Service) putImmutable(ctx context.Context, key string, data []byte, ret
 
 var ErrObjectAlreadyExists = errors.New("immutable archive object already exists")
 
-func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, attemptID string, leaseToken int64) (State, string, error) {
+func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, attemptID string, leaseToken int64) (State, string, string, error) {
 	state, etag, err := s.States.Load(ctx, partitionID)
 	if err == nil {
+		// A process restart that resumes durable snapshot or multipart progress is
+		// the same logical archive attempt. The fencing token distinguishes the
+		// new lease holder from the process that previously owned this attempt.
+		if state.Status != StatusCommitted && state.PendingCommit == nil && state.ActiveAttemptID != "" &&
+			(len(state.SnapshotPaths) > 0 || len(state.Uploads) > 0) {
+			attemptID = state.ActiveAttemptID
+		}
 		state.ActiveAttemptID = attemptID
 		state.FencingToken++
 		if leaseToken > state.FencingToken {
@@ -582,10 +589,10 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 		state.Status = StatusLocked
 		state.UpdatedAt = s.now()
 		newETag, swapErr := s.States.CompareAndSwap(ctx, state, etag)
-		return state, newETag, swapErr
+		return state, newETag, attemptID, swapErr
 	}
 	if !errors.Is(err, ErrNotFound) {
-		return State{}, "", err
+		return State{}, "", "", err
 	}
 	state = State{
 		SchemaVersion: 1, PartitionID: partitionID, Region: s.Config.Region,
@@ -595,9 +602,9 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 	}
 	etag, err = s.States.Create(ctx, state)
 	if err != nil {
-		return State{}, "", err
+		return State{}, "", "", err
 	}
-	return state, etag, nil
+	return state, etag, attemptID, nil
 }
 
 func (s *Service) fail(ctx context.Context, state State, etag string, cause error) (State, error) {

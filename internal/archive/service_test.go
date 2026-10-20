@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -170,6 +171,11 @@ func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 		t.Fatalf("persisted multipart progress = %+v, want completed part 1", prior.Parts)
 	}
 	partOneUploads := objects.partUploads[prior.UploadID][1]
+	// A hard process death leaves the last persisted progress status in the
+	// state store; the next lease holder must keep the logical attempt ID too.
+	persisted := states.states[first.PartitionID]
+	persisted.Status = StatusUploading
+	states.states[first.PartitionID] = cloneTestState(persisted)
 
 	second, err := service.Archive(context.Background(), "20261019")
 	if err != nil {
@@ -178,11 +184,20 @@ func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	if second.Status != StatusCommitted || len(second.Uploads) != 0 || source.created != 1 || !source.deleted {
 		t.Fatalf("resumed archive did not finish cleanly: state=%+v created=%d deleted=%t", second, source.created, source.deleted)
 	}
+	if second.Committed == nil || second.Committed.AttemptID != first.ActiveAttemptID {
+		t.Fatalf("resumed multipart upload must keep its logical attempt ID: first=%q committed=%+v", first.ActiveAttemptID, second.Committed)
+	}
+	if second.FencingToken <= first.FencingToken {
+		t.Fatalf("takeover fencing token did not advance: first=%d second=%d", first.FencingToken, second.FencingToken)
+	}
 	if objects.partUploads[prior.UploadID][1] != partOneUploads {
 		t.Fatal("resume re-uploaded an already completed multipart part")
 	}
 	if len(objects.completed) != 1 || objects.completed[0] != prior.Key {
 		t.Fatalf("completed keys = %v, want original resumable key %q", objects.completed, prior.Key)
+	}
+	if !strings.Contains(prior.Key, "/attempt="+second.Committed.AttemptID+"/data/") {
+		t.Fatalf("resumed data key %q is outside committed attempt %q", prior.Key, second.Committed.AttemptID)
 	}
 }
 
