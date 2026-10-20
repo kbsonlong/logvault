@@ -12,11 +12,13 @@
 
 ## 代码实现与本地验证
 
-仓库当前按可独立验证的包实现归档核心流程：`internal/archive` 负责状态机、账本完整性门禁、清单和提交；`internal/s3store` 负责带 Object Lock 的对象写入、条件状态更新和可恢复 multipart；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。S3 状态记录应使用独立的可变 Bucket，不能写入启用了默认 Compliance 保留的归档 Bucket。
+仓库当前实现的是可组合、可本地验证的归档库，不是可直接部署的生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单和提交流程；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新和可恢复 multipart；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。当前 `CompletenessVerifier` 只定义账本验证边界，生产采集账本及其适配器尚未实现；现有证明字段也不能单独证明某次补档确由迟到日志触发。
 
-快照文件通过 multipart 分片上传，分区状态持久化 Upload ID 和分片进度。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 可为该 Store 的上传设置共享字节速率上限，设为 `0` 表示不限速；分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
+当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
-Docker MinIO 初始化、Bucket 权限和 S3 集成测试步骤见[本地 MinIO 开发说明](docs/local-development.md)。目前仓库提供可组合的归档库和适配器；独立采集账本的生产实现、Controller 部署配置和完整恢复命令仍需结合目标集群接入，不能把本地 MinIO 测试视为生产验收。
+快照文件通过 multipart 分片上传，分区状态持久化 Upload ID 和分片进度。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率，设为 `0` 表示不限速；同一实例的上传共享限速器，但多进程或多副本的总速率不会被该设置全局约束。该配置也不限制本地快照读取或 SHA-256 计算；这些资源限制仍需单独实现和验收。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
+
+Docker MinIO 初始化、Bucket 权限和 S3 集成测试步骤见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需实现独立采集账本及迟到数据证明、部署 Controller 和配置、明确多副本全局限速策略，并提供完整恢复命令与数值化 RPO/RTO 验收。不能把本地 MinIO 测试视为生产验收。
 
 ---
 
@@ -260,7 +262,7 @@ Lease 解决的是任务协调，不是 S3 的事务锁。
 
 每个任务必须有稳定的 `partition_id`（Region + UTC 日期）、唯一的 `attempt_id`（每次执行一个）、每次获取或接管 Lease 时递增的 `fencing_token`，以及每次正式归档发布时递增的 `archive_generation`。成功获取 Lease 后，Controller 还必须通过状态存储条件更新登记当前 `active_attempt_id` 和 `fencing_token`；新任务接管时递增 token 并替换 active attempt。每个 attempt 只能写入自己的不可变 S3 前缀，例如 `partition=YYYYMMDD/attempt=<attempt_id>/data/`，不得写入可被其他 attempt 覆盖的数据 Key。
 
-正式提交由状态存储的条件更新决定：仅当 `active_attempt_id`、`fencing_token` 和当前 `committed_generation` 都与预期值相同、没有其它 `pending_commit`，且任务是合法的首次提交或经账本确认的迟到数据补档时，才可写入提交决定。被接管的旧任务即使恢复运行，也无法通过该条件更新。DynamoDB 可作为状态存储，通过条件表达式实现该栅栏；Lease 仍负责减少并发工作，不能代替条件更新。
+正式提交由状态存储的条件更新决定：仅当 `active_attempt_id`、`fencing_token` 和当前 `committed_generation` 都与预期值相同、没有其它 `pending_commit`，且任务是合法的首次提交或经账本确认的迟到数据补档时，才可写入提交决定。被接管的旧任务即使恢复运行，也无法通过该条件更新。DynamoDB 可作为生产状态存储候选，通过条件表达式实现该栅栏；Lease 仍负责减少并发工作，不能代替条件更新。当前代码使用独立可变 S3 Bucket 和 ETag 条件写入，并已在本地 MinIO 验证 CAS；这只验证适配器行为，不代表已完成目标集群的多副本故障、账号权限和灾备验收。
 
 ## 7. LogVault 归档状态机
 
@@ -361,7 +363,7 @@ s3://pci-vlogs-archive-sg/
 11. 删除 VictoriaLogs 临时快照；失败时保留清理待办，不改变已提交状态。
 12. 释放 Lease，保存操作记录和执行结果。
 
-快照文件采用可恢复 multipart：分区状态持久化每个文件的对象 Key、Upload ID、校验和、分片大小和已确认分片；任务接管后先向 S3 列出实际分片，再只传缺失分片，并在每片成功后通过状态存储 CAS 保存进度。若 S3 已完成对象而进程尚未更新状态，接管者读取对象并复核大小和 SHA-256 后清除过期 checkpoint。可通过 `s3store.Config.UploadBytesPerSecond` 限制该 Store 的上传总速率，所有 multipart 上传共享同一个限速器；归档和状态 Bucket 必须分离，避免状态 CAS 产生大量长期锁定的旧版本。
+快照文件采用可恢复 multipart：分区状态持久化每个文件的对象 Key、Upload ID、校验和、分片大小和已确认分片；任务接管后先向 S3 列出实际分片，再只传缺失分片，并在每片成功后通过状态存储 CAS 保存进度。若 S3 已完成对象而进程尚未更新状态，接管者读取对象并复核大小和 SHA-256 后清除过期 checkpoint。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的上传速率，该实例的 multipart 上传共享限速器；它不是跨 Controller 副本的全局带宽配额。归档和状态 Bucket 必须分离，避免状态 CAS 产生大量长期锁定的旧版本。
 
 第 8 步提交决定之前的任一步骤失败时：
 
