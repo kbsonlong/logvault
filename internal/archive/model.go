@@ -11,6 +11,7 @@ var (
 	ErrNotFound                = errors.New("archive state not found")
 	ErrConflict                = errors.New("archive state conflict")
 	ErrAlreadyCommitted        = errors.New("partition already has a committed archive")
+	ErrLateDataNotVerified     = errors.New("replacement requires a ledger proof of late data")
 	ErrMultipartUploadNotFound = errors.New("multipart upload not found")
 )
 
@@ -117,6 +118,7 @@ type Manifest struct {
 	ArchiveGeneration int64       `json:"archive_generation"`
 	FencingToken      int64       `json:"fencing_token"`
 	SourceLedgerRef   string      `json:"source_ledger_ref,omitempty"`
+	LateDataRef       string      `json:"late_data_ref,omitempty"`
 	RetainUntil       time.Time   `json:"retain_until"`
 	FileCount         int         `json:"file_count"`
 	Files             []FileEntry `json:"files"`

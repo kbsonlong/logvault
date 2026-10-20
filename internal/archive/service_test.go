@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"testing"
 	"time"
@@ -83,6 +84,68 @@ func TestArchiveUploadFailurePreservesSnapshot(t *testing.T) {
 	}
 }
 
+func TestArchiveReplacementRequiresLateDataProofWithoutMutatingCommit(t *testing.T) {
+	root := t.TempDir()
+	source := &testSnapshotSource{root: root}
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	service := testService(root, source, states, objects)
+
+	if _, err := service.Archive(context.Background(), "20261019"); err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := states.Load(context.Background(), "us-east-1/20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Config.AllowReplacement = true
+	service.Completeness = testCompleteness{}
+
+	got, err := service.Archive(context.Background(), "20261019")
+	if !errors.Is(err, ErrLateDataNotVerified) {
+		t.Fatalf("replacement error = %v, want ErrLateDataNotVerified", err)
+	}
+	if got.CommittedGeneration != before.CommittedGeneration || got.Committed == nil || got.Committed.AttemptID != before.Committed.AttemptID {
+		t.Fatalf("rejected replacement did not return the authoritative commit: %+v", got)
+	}
+	after, _, err := states.Load(context.Background(), "us-east-1/20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("rejected replacement mutated committed state:\nbefore=%+v\nafter=%+v", before, after)
+	}
+	if source.created != 1 || len(objects.values) != 3 {
+		t.Fatalf("rejected replacement created artifacts: snapshots=%d objects=%d", source.created, len(objects.values))
+	}
+}
+
+func TestArchiveReplacementCommitsWithLateDataProof(t *testing.T) {
+	root := t.TempDir()
+	source := &testSnapshotSource{root: root}
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	service := testService(root, source, states, objects)
+
+	if _, err := service.Archive(context.Background(), "20261019"); err != nil {
+		t.Fatal(err)
+	}
+	service.Config.AllowReplacement = true
+	service.Completeness = testCompleteness{lateDataRef: "ledger://late-data/20261019/batch-7"}
+
+	got, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusCommitted || got.CommittedGeneration != 2 || got.Committed == nil || got.Committed.ArchiveGeneration != 2 {
+		t.Fatalf("replacement did not commit generation 2: %+v", got)
+	}
+	manifest := objects.values[got.Committed.Manifest.Key].content
+	if !bytes.Contains(manifest, []byte(`"late_data_ref":"ledger://late-data/20261019/batch-7"`)) {
+		t.Fatalf("replacement manifest does not retain its late-data ledger reference: %s", manifest)
+	}
+}
+
 func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	root := t.TempDir()
 	source := &testSnapshotSource{root: root, content: bytes.Repeat([]byte("p"), int(minS3UploadPartSize)+1)}
@@ -134,10 +197,12 @@ func testService(root string, source SnapshotSource, states StateStore, objects 
 	}
 }
 
-type testCompleteness struct{}
+type testCompleteness struct {
+	lateDataRef string
+}
 
-func (testCompleteness) Verify(context.Context, string, string) (CompletenessProof, error) {
-	return CompletenessProof{LedgerRef: "ledger://batch/20261019", Verified: true}, nil
+func (c testCompleteness) Verify(context.Context, string, string) (CompletenessProof, error) {
+	return CompletenessProof{LedgerRef: "ledger://batch/20261019", LateDataRef: c.lateDataRef, Verified: true}, nil
 }
 
 type testLeaseManager struct{}

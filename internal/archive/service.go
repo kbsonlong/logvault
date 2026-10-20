@@ -18,8 +18,9 @@ import (
 )
 
 type CompletenessProof struct {
-	LedgerRef string
-	Verified  bool
+	LedgerRef   string
+	LateDataRef string
+	Verified    bool
 }
 
 // CompletenessVerifier must compare the selected VictoriaLogs source against
@@ -78,9 +79,24 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	// A routine retry must not mutate the authoritative committed state just
 	// to discover that this partition is already complete. A pending commit is
 	// different: the next holder must finish that durable decision first.
+	var proof CompletenessProof
+	proofVerified := false
 	if existing, _, loadErr := s.States.Load(ctx, partitionID); loadErr == nil {
 		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil && !s.Config.AllowReplacement {
 			return existing, ErrAlreadyCommitted
+		}
+		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil {
+			proof, err = s.Completeness.Verify(ctx, partitionDate, s.Config.SourceInstance)
+			if err != nil {
+				return existing, fmt.Errorf("verify replacement completeness: %w", err)
+			}
+			if !proof.Verified || proof.LedgerRef == "" {
+				return existing, errors.New("completeness verifier returned no verified ledger proof")
+			}
+			if proof.LateDataRef == "" {
+				return existing, ErrLateDataNotVerified
+			}
+			proofVerified = true
 		}
 	} else if !errors.Is(loadErr, ErrNotFound) {
 		return State{}, loadErr
@@ -101,12 +117,14 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return State{}, ErrAlreadyCommitted
 	}
 
-	proof, err := s.Completeness.Verify(ctx, partitionDate, s.Config.SourceInstance)
-	if err != nil {
-		return s.fail(ctx, state, etag, fmt.Errorf("verify source completeness: %w", err))
-	}
-	if !proof.Verified || proof.LedgerRef == "" {
-		return s.fail(ctx, state, etag, errors.New("completeness verifier returned no verified ledger proof"))
+	if !proofVerified {
+		proof, err = s.Completeness.Verify(ctx, partitionDate, s.Config.SourceInstance)
+		if err != nil {
+			return s.fail(ctx, state, etag, fmt.Errorf("verify source completeness: %w", err))
+		}
+		if !proof.Verified || proof.LedgerRef == "" {
+			return s.fail(ctx, state, etag, errors.New("completeness verifier returned no verified ledger proof"))
+		}
 	}
 
 	// A failed attempt keeps its snapshot until a commit exists. Reuse those
@@ -146,7 +164,8 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		SourceInstance: s.Config.SourceInstance, AttemptID: attemptID,
 		ArchiveGeneration: archiveGeneration, FencingToken: state.FencingToken,
 		SourceLedgerRef: proof.LedgerRef, RetainUntil: retainUntil,
-		Files: []FileEntry{}, CreatedAt: s.now(),
+		LateDataRef: proof.LateDataRef,
+		Files:       []FileEntry{}, CreatedAt: s.now(),
 	}
 	for snapshotIndex, snapshotPath := range snapshotPaths {
 		files, walkErr := s.snapshotFiles(snapshotPath)
