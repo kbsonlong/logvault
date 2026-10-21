@@ -60,10 +60,10 @@ LOGVAULT_MINIO_BUCKET=logvault-archive-local \
 LOGVAULT_MINIO_STATE_BUCKET=logvault-state-local \
 LOGVAULT_MINIO_LEDGER_BUCKET=logvault-state-local \
 LOGVAULT_MINIO_REGION=us-east-1 \
-rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... ./internal/ledger/... -count=1
+rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... ./internal/ledger/... ./internal/ledgerhttp/... -count=1
 ```
 
-The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, archive state ETag CAS, and concurrent ledger receipt writes through S3 ETag CAS. The ledger test uses a timestamped key prefix in the mutable state bucket. Because archive objects use Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive and ledger state must use a mutable bucket with conditional `PutObject` writes; never point them at the Object Lock archive bucket.
+The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, archive state ETag CAS, concurrent ledger receipt writes through S3 ETag CAS, and the authenticated writer-to-ledger HTTP round trip with proof verification. Ledger tests use timestamped key prefixes in the mutable state bucket. Because archive objects use Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive and ledger state must use a mutable bucket with conditional `PutObject` writes; never point them at the Object Lock archive bucket.
 
 ## Run the scheduled worker mode
 

@@ -95,7 +95,7 @@ export LOGVAULT_MINIO_STATE_BUCKET="$state_bucket"
 export LOGVAULT_MINIO_LEDGER_BUCKET="$state_bucket"
 export LOGVAULT_MINIO_REGION="$region"
 
-rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... ./internal/ledger/... -count=1
+rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... ./internal/ledger/... ./internal/ledgerhttp/... -count=1
 
 if (( started_minio )); then
 	printf '%s\n' 'MinIO was started by this harness and is left running with its persistent volume.'
