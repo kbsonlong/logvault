@@ -103,7 +103,7 @@ LOGVAULT_VLOGS_ENDPOINT="$source_url" \
 LOGVAULT_VLOGS_STORAGE_ROOT="$workdir/source/storage" \
 LOGVAULT_VLOGS_AUTH_KEY="$auth_key" \
 LOGVAULT_RESTORE_DESTINATION="$restore_destination" \
-rtk proxy go test -tags=integration ./cmd/logvault-restore -run '^TestVictoriaLogsMinIORestoreDrill$' -count=1 -v
+rtk proxy go test -tags=integration ./internal/command/restore -run '^TestVictoriaLogsMinIORestoreDrill$' -count=1 -v
 
 restore_storage="$workdir/restored-victorialogs/storage"
 partition_path="$restore_storage/partitions/$partition_date"

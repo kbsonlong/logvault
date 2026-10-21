@@ -12,7 +12,7 @@
 
 ## 代码实现与本地验证
 
-仓库提供一个 `logvault` 可执行文件，通过 Cobra 子命令运行归档、快照 Sidecar、账本 HTTP 服务和恢复工具。Kubernetes 中仍按职责运行独立进程，例如 Controller 使用 `logvault archive --schedule`，Sidecar 使用 `logvault sidecar`，Ledger 使用 `logvault ledger`；Restore 使用 `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`。旧的 `cmd/logvault-*` 构建入口暂时保留为兼容包装，Docker 镜像只构建和包含统一的 `/usr/local/bin/logvault`。命令实现位于 `internal/command/{archive,sidecar,ledger,restore}`。
+仓库提供一个 `logvault` 可执行文件，通过 Cobra 子命令运行归档、快照 Sidecar、账本 HTTP 服务和恢复工具。Kubernetes 中仍按职责运行独立进程，例如 Controller 使用 `logvault archive --schedule`，Sidecar 使用 `logvault sidecar`，Ledger 使用 `logvault ledger`；Restore 使用 `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`。唯一 CLI 入口位于 `cmd/logvault`，命令实现位于 `internal/command/{archive,sidecar,ledger,restore}`；Docker 镜像只构建和包含统一的 `/usr/local/bin/logvault`。
 
 命令层支持同一进程访问双 PVC 的 A 首选/B 接管，也支持各自挂载本地 PVC 的 A/B 双 Worker 健康门控；当前还没有自定义 Kubernetes Reconciler 或持久化任务队列，也没有经过目标集群验收的完整生产部署。`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。`deploy/archive-controller.yaml` 是远端 Sidecar 模式的双副本 Deployment 示例；`deploy/archive-worker-rbac.yaml` 提供 worker 所需的最小 Lease RBAC 示例。两者都需要按目标集群补齐身份、TLS、网络策略和存储权限并完成验收。
 
