@@ -34,6 +34,10 @@ func TestArchiveCommitsVerifiedSnapshotAndCleansIt(t *testing.T) {
 	if got.Committed.Commit.VersionID == "" || got.Committed.Manifest.VersionID == "" {
 		t.Fatalf("commit and manifest must reference immutable S3 versions: %+v", got.Committed)
 	}
+	wantPrefix := objectPrefix("us-east-1", "20261019", got.Committed.AttemptID)
+	if got.ObjectPrefix != wantPrefix || !strings.HasPrefix(got.Committed.Manifest.Key, wantPrefix) {
+		t.Fatalf("archive object prefix = %q, manifest key = %q, want prefix %q", got.ObjectPrefix, got.Committed.Manifest.Key, wantPrefix)
+	}
 	if got.CleanupStatus != CleanupSucceeded || len(got.SnapshotPaths) != 0 || !source.deleted {
 		t.Fatalf("snapshot cleanup was not persisted: state=%+v deleted=%t", got, source.deleted)
 	}
@@ -55,6 +59,20 @@ func TestArchiveCommitsVerifiedSnapshotAndCleansIt(t *testing.T) {
 	}
 	if state.Status != StatusCommitted {
 		t.Fatalf("duplicate request left committed state in %q", state.Status)
+	}
+}
+
+func TestLegacyArchiveStateUsesUnprefixedRegionObjectLayout(t *testing.T) {
+	state := State{PartitionDate: "20261019", ActiveAttemptID: "attempt-legacy"}
+	if got, want := stateObjectPrefix(state), legacyObjectPrefix("20261019", "attempt-legacy"); got != want {
+		t.Fatalf("legacy object prefix = %q, want %q", got, want)
+	}
+	committedState := State{PartitionDate: "20261019", Committed: &CommitRef{AttemptID: "attempt-committed"}}
+	if got, want := stateObjectPrefix(committedState), legacyObjectPrefix("20261019", "attempt-committed"); got != want {
+		t.Fatalf("legacy committed object prefix = %q, want %q", got, want)
+	}
+	if got, want := objectPrefix("cluster/prod", "20261019", "attempt-new"), "region=cluster%2Fprod/partition=20261019/attempt=attempt-new/"; got != want {
+		t.Fatalf("region-scoped object prefix = %q, want %q", got, want)
 	}
 }
 

@@ -13,6 +13,14 @@ leader schedules catch-up through
 `N-1`; data written later into that store is picked up by the next run. The
 VictoriaLogs timezone and archive partition timezone must match.
 
+`archive.topology` controls archive identity. `cluster` (the chart default)
+means one logical archive stream: Archive replicas share one Lease, region,
+and source ID. `instances` gives every StatefulSet Pod a suffixed Lease,
+region, and source ID, so each single-node store is archived separately. The
+`cluster` mode currently elects one local snapshot source; it does not yet
+coordinate snapshots across the storage nodes of a distributed VictoriaLogs
+cluster.
+
 ## Prerequisites
 
 - Docker and kind; the local cluster name is `kubevisual`.
@@ -107,8 +115,8 @@ kubectl -n logvault port-forward service/logvault-minio 9000:9000 9001:9001
 ```
 
 The MinIO console is at `http://127.0.0.1:9001`. Check that the archive bucket
-contains a `regions/` object for the configured region and that the state bucket
-contains the committed partition state. The archive sidecar exposes Prometheus
+contains a `region=<region>/partition=<date>/attempt=<id>/` prefix and that the
+state bucket contains the committed partition state. The archive sidecar exposes Prometheus
 metrics through `logvault-archive-metrics:9464`; this chart does not create a
 ServiceMonitor.
 
@@ -118,6 +126,7 @@ Important values:
 
 | Value | Meaning |
 | --- | --- |
+| `archive.topology` | `cluster` for one shared archive stream, or `instances` to archive each single-node Pod separately |
 | `victoriaLogs.replicas` | Number of single-node stores; each has its own PVC, while Archive replicas share one leader Lease and archive region |
 | `archive.startDate` | Required oldest UTC partition to include in catch-up |
 | `archive.scheduleUTC` | Daily schedule in UTC; defaults to `02:00` |

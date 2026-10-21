@@ -10,7 +10,7 @@
 - `logvault archive --schedule`：在 VictoriaLogs storage Pod 的独立 Archive 容器中运行调度器。
 - `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`：下载并验证已提交归档。
 
-每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。多个 Archive 容器检查本地 VictoriaLogs 健康状态，然后竞争同一个 Kubernetes leader Lease；只有本地 VictoriaLogs 健康且持有 Lease 的进程执行调度和归档。仓库 Helm chart 默认部署 3 个 VictoriaLogs 单机实例，每个实例有自己的 PVC；Vector 配置三个独立 sink，每条日志都会分别写入三个实例。VictoriaLogs 本身不复制数据，也不提供聚合查询。三个 Archive 容器共享一个 leader Lease、region 和稳定的逻辑 source ID，由胜出的容器从它所在 Pod 的本地 API/PVC 归档一份数据；选主切换后新 leader 继续使用相同归档身份。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
+每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。`LOGVAULT_ARCHIVE_TOPOLOGY` 选择归档身份模式：`cluster` 下候选 Archive 共享 leader Lease、region 和逻辑 source ID，只由一个健康 leader 归档；`instances` 下每个 Pod 派生独立 Lease、region 和 source ID，分别归档。Helm chart 默认用 `cluster` 模式，因为 Vector 配置三个独立 sink，把每条日志分别写入三份单机存储，作为一个逻辑归档流。VictoriaLogs 本身不复制数据，也不提供聚合查询。当前 `cluster` 模式只从 leader 所在 Pod 的本地 API/PVC 创建快照；它还不是 VictoriaLogs 分布式集群的全节点一致性快照实现。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
 
 采集完整性属于 Vector 到 VictoriaLogs 的链路。LogVault 不读取 Vector checkpoint，也不接收 Vector receipt。其保证从 VictoriaLogs 创建出的快照开始：逐文件计算 SHA-256，将对象写入 S3，按精确对象版本复读并校验，最后提交 Manifest 和 Commit。`verified` 只表示归档快照字节经过校验，不代表上游日志采集无丢失。
 
@@ -34,7 +34,7 @@ flowchart LR
   R -->|按版本下载并校验| S3
 ```
 
-Vector 对同一 source 配置三个 sink，将每条日志分别扇出到三个 VictoriaLogs 实例；实例仍各自保存数据，查询时需指定具体实例。三个 Archive 候选者竞争一个 leader Lease，leader 直接读取自己所在 Pod 的快照 PVC，并向共享 region 提交一份归档；因此这依赖 Vector 将数据写入所有实例，且不提供三份存储之间的原子一致性或落后副本修复。只有归档对象和状态写入 S3。生产部署应给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
+Vector 对同一 source 配置三个 sink，将每条日志分别扇出到三个 VictoriaLogs 实例；实例仍各自保存数据，查询时需指定具体实例。`cluster` 归档模式下 leader 直接读取本地快照 PVC，并向共享 region 提交一份归档；因此依赖 Vector 将日志写到所有实例，且不提供三份存储间的原子一致性或落后副本修复。`instances` 模式为每个 Pod 使用独立 region，状态和对象在 S3 中分开。只有归档对象和状态写入 S3。生产部署应给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
 
 ## 3. 组件职责
 
@@ -101,12 +101,12 @@ sequenceDiagram
 S3 数据对象按如下结构组织：
 
 ```text
-partition=<YYYYMMDD>/attempt=<id>/data/<snapshot-index>/<relative-path>
-partition=<YYYYMMDD>/attempt=<id>/manifest.json
-partition=<YYYYMMDD>/attempt=<id>/commit.json
+region=<escaped-region>/partition=<YYYYMMDD>/attempt=<id>/data/<snapshot-index>/<relative-path>
+region=<escaped-region>/partition=<YYYYMMDD>/attempt=<id>/manifest.json
+region=<escaped-region>/partition=<YYYYMMDD>/attempt=<id>/commit.json
 ```
 
-Manifest 记录来源实例、attempt、generation、fencing token、每个数据对象的 key、大小、SHA-256、精确版本 ID 和保留截止时间。Commit 引用 Manifest。独立 State Bucket 的 key 由 region/date 分区标识生成。Archive 和 State Bucket 必须分开。
+Manifest 记录来源实例、attempt、generation、fencing token、每个数据对象的 key、大小、SHA-256、精确版本 ID 和保留截止时间。Commit 引用 Manifest。独立 State Bucket 的 key 由 region/date 分区标识生成。Archive 和 State Bucket 必须分开。旧版本对象仍使用 `partition=<date>/attempt=<id>/...`；State 中新增的 `object_prefix` 记录新格式，缺少该字段的旧状态按旧前缀恢复，因此无需搬迁现存对象。当前命名适合一个逻辑快照流；真正的分布式 VictoriaLogs 集群若分别快照多个 storage 节点，还需在对象 key 和 Manifest 中加入稳定的 storage-node ID，并协调全节点快照边界。
 
 常见状态路径：
 
@@ -125,14 +125,15 @@ LOCKED -> SNAPSHOTTED -> UPLOADING -> VERIFIED -> UPLOADED
 
 ```text
 LOGVAULT_ARCHIVE_LEADER_ELECTION=true
+LOGVAULT_ARCHIVE_TOPOLOGY=cluster # cluster 或 instances
 LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<所有候选 Archive 副本共享的 Lease ID>
 LOGVAULT_SNAPSHOT_ROOT=<VictoriaLogs 快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
 LOGVAULT_ARCHIVE_START_DATE=<YYYYMMDD>
 LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00
 LOGVAULT_VICTORIALOGS_TIMEZONE=UTC
-LOGVAULT_ARCHIVE_REGION=<候选 Archive 副本共享的归档逻辑区域>
-LOGVAULT_SOURCE_INSTANCE=<稳定的 VictoriaLogs 来源 ID>
+LOGVAULT_ARCHIVE_REGION=<归档逻辑区域基名>
+LOGVAULT_SOURCE_INSTANCE=<稳定的 VictoriaLogs 来源 ID 基名>
 LOGVAULT_ARCHIVE_BUCKET=<启用 Object Lock 的 Bucket>
 LOGVAULT_STATE_BUCKET=<独立可变状态 Bucket>
 LOGVAULT_RETENTION_DAYS=366

@@ -83,20 +83,21 @@ rtk go run ./cmd/logvault archive --schedule
 
 ## 5. Kubernetes Archive 容器
 
-把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。多个候选 Archive 共享 schedule、region、source ID 和 leader Lease ID；健康副本竞争选主，由胜者从自己的本地存储创建快照并上传。Kind chart 中三个 Vector sink 将日志分别写入三个单机 VictoriaLogs；Archive 使用稳定的共享身份，因此正常情况下只提交一份逻辑归档。Vector sink 之间不是事务性复制，leader 切换时可能从另一个本地副本继续；需监控各 sink 的失败和积压。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
+把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。Kind chart 中三个 Vector sink 将日志分别写入三个单机 VictoriaLogs；`LOGVAULT_ARCHIVE_TOPOLOGY=cluster` 让 Archive 使用共享身份并只提交一份逻辑归档。`instances` 模式则给每个 Pod 派生独立 region、source ID 和 Lease，分别归档每个单机存储。Vector sink 之间不是事务性复制，leader 切换时可能从另一个本地副本继续；需监控各 sink 的失败和积压。这里的 `cluster` 当前只选一个本地快照源，尚未实现真正 VictoriaLogs 分布式集群的全节点一致性快照。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
 
 Archive 需挂载 VictoriaLogs 实际快照目录，并配置以下主要值：
 
 ```text
 LOGVAULT_ARCHIVE_LEADER_ELECTION=true
-LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<同一存储候选副本共享的 ID>
+LOGVAULT_ARCHIVE_TOPOLOGY=cluster # cluster 或 instances
+LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<同一归档拓扑候选副本共享的基名>
 LOGVAULT_SNAPSHOT_ROOT=<共享 PVC 内快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
 LOGVAULT_ARCHIVE_START_DATE=<YYYYMMDD>
 LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00
 LOGVAULT_VICTORIALOGS_TIMEZONE=<VictoriaLogs 实际 IANA 时区>
-LOGVAULT_ARCHIVE_REGION=<独立存储唯一的逻辑归档区域>
-LOGVAULT_SOURCE_INSTANCE=<稳定的逻辑来源标识>
+LOGVAULT_ARCHIVE_REGION=<逻辑归档区域基名>
+LOGVAULT_SOURCE_INSTANCE=<稳定的逻辑来源标识基名>
 LOGVAULT_ARCHIVE_BUCKET=<Object Lock Bucket>
 LOGVAULT_STATE_BUCKET=<独立可变 Bucket>
 LOGVAULT_RETENTION_DAYS=366

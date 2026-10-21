@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -191,7 +192,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	if err != nil {
 		return State{}, fmt.Errorf("encode manifest: %w", err)
 	}
-	manifestKey := objectPrefix(partitionDate, attemptID) + "manifest.json"
+	manifestKey := stateObjectPrefix(state) + "manifest.json"
 	manifestRef, err := s.putImmutable(ctx, manifestKey, manifestBytes, retainUntil)
 	if err != nil {
 		return s.fail(ctx, state, etag, fmt.Errorf("upload manifest: %w", err))
@@ -228,7 +229,7 @@ func (s *Service) recoverCommit(ctx context.Context, state State, etag string) (
 	if pending == nil {
 		return state, errors.New("no pending commit to recover")
 	}
-	markerKey := objectPrefix(state.PartitionDate, pending.AttemptID) + "commit.json"
+	markerKey := stateObjectPrefix(state) + "commit.json"
 	marker, err := json.Marshal(struct {
 		SchemaVersion  int       `json:"schema_version"`
 		PartitionID    string    `json:"partition_id"`
@@ -437,7 +438,7 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 		return ObjectRef{}, fmt.Errorf("snapshot file %s size mismatch: read %d bytes, source reported %d", file.key, hashed, file.size)
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
-	key := objectPrefix(partitionDate, attemptID) + "data/" + fileKey
+	key := stateObjectPrefix(*state) + "data/" + fileKey
 	if resumable, ok := s.Objects.(ResumableObjectStore); ok && file.size > 0 {
 		return s.uploadMultipart(ctx, resumable, key, fileKey, file, file.size, digest, retainUntil, state, etag)
 	}
@@ -719,6 +720,9 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 			state.Uploads = nil
 			state.AttemptObjects = nil
 		}
+		if state.ActiveAttemptID != attemptID {
+			state.ObjectPrefix = objectPrefix(s.Config.Region, partitionDate, attemptID)
+		}
 		state.ActiveAttemptID = attemptID
 		state.ActiveSourceInstance = sourceInstance
 		state.FencingToken++
@@ -735,7 +739,8 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 	}
 	state = State{
 		SchemaVersion: 1, PartitionID: partitionID, Region: s.Config.Region,
-		PartitionDate: partitionDate, Status: StatusLocked, ActiveSourceInstance: sourceInstance,
+		PartitionDate: partitionDate, ObjectPrefix: objectPrefix(s.Config.Region, partitionDate, attemptID),
+		Status: StatusLocked, ActiveSourceInstance: sourceInstance,
 		ActiveAttemptID: attemptID, FencingToken: max64(1, leaseToken),
 		UpdatedAt: s.now(),
 	}
@@ -852,8 +857,26 @@ func partitionEnd(date string) time.Time {
 	return parsed.UTC().Add(24 * time.Hour)
 }
 
-func objectPrefix(date, attemptID string) string {
+func objectPrefix(region, date, attemptID string) string {
+	return "region=" + url.PathEscape(region) + "/partition=" + date + "/attempt=" + attemptID + "/"
+}
+
+func legacyObjectPrefix(date, attemptID string) string {
 	return "partition=" + date + "/attempt=" + attemptID + "/"
+}
+
+func stateObjectPrefix(state State) string {
+	if state.ObjectPrefix != "" {
+		return state.ObjectPrefix
+	}
+	attemptID := state.ActiveAttemptID
+	if attemptID == "" && state.PendingCommit != nil {
+		attemptID = state.PendingCommit.AttemptID
+	}
+	if attemptID == "" && state.Committed != nil {
+		attemptID = state.Committed.AttemptID
+	}
+	return legacyObjectPrefix(state.PartitionDate, attemptID)
 }
 
 func within(root, path string) bool {

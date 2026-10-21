@@ -27,6 +27,8 @@ archive:
   enabled: true
   image: logvault:kind
   imagePullPolicy: IfNotPresent
+  # cluster = one logical dataset and one elected archive; instances = archive each Pod's single-node store separately.
+  topology: cluster
   # Set explicitly at install time to the oldest partition to archive (UTC).
   startDate: ""
   scheduleUTC: "02:00"

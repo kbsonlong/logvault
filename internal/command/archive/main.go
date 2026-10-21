@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -47,6 +48,7 @@ type config struct {
 	uploadRate                int64
 	localReadRate             int64
 	retentionDays             int
+	topology                  string
 	namespace                 string
 	leaseHolder               string
 	leaderLeaseID             string
@@ -76,6 +78,9 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	cfg, err := parseConfig(args, getenv)
 	if err != nil {
 		return err
+	}
+	if cfg.schedule {
+		log.Printf("logvault archive: topology=%s region=%s source_instance=%s", cfg.topology, cfg.region, cfg.source)
 	}
 	archiveStore, err := s3store.New(ctx, s3store.Config{
 		Bucket: cfg.archiveBucket, Region: cfg.s3Region, Endpoint: cfg.s3Endpoint,
@@ -257,6 +262,13 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, errors.New("LOGVAULT_ARCHIVE_RETRY_MAX must be at least LOGVAULT_ARCHIVE_RETRY_BASE")
 	}
 	cfg.schedule = *schedule
+	cfg.topology = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_TOPOLOGY"))
+	if cfg.topology == "" {
+		cfg.topology = "cluster"
+	}
+	if cfg.topology != "cluster" && cfg.topology != "instances" {
+		return config{}, errors.New("LOGVAULT_ARCHIVE_TOPOLOGY must be cluster or instances")
+	}
 	rawLeaderElection := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_LEADER_ELECTION"))
 	if rawLeaderElection != "" {
 		cfg.leaderElection, err = strconv.ParseBool(rawLeaderElection)
@@ -294,9 +306,6 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	if cfg.region, err = get("LOGVAULT_ARCHIVE_REGION"); err != nil {
 		return config{}, err
-	}
-	if suffix := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_REGION_SUFFIX")); suffix != "" {
-		cfg.region = strings.TrimRight(cfg.region, "-") + "-" + suffix
 	}
 	if cfg.source, err = get("LOGVAULT_SOURCE_INSTANCE"); err != nil {
 		return config{}, err
@@ -369,6 +378,12 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if cfg.leaderLeaseID == "" {
 		cfg.leaderLeaseID = archiveLeaderLeaseID
 	}
+	if cfg.topology == "instances" {
+		instanceID := withIdentitySuffix(cfg.namespace, cfg.leaseHolder)
+		cfg.region = withIdentitySuffix(cfg.region, instanceID)
+		cfg.source = withIdentitySuffix(cfg.source, instanceID)
+		cfg.leaderLeaseID = withIdentitySuffix(cfg.leaderLeaseID, instanceID)
+	}
 	cfg.alertWebhook = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"))
 	cfg.alertToken = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"))
 	if cfg.alertWebhook == "" && cfg.alertToken != "" {
@@ -390,6 +405,10 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	cfg.partitionDate = *partition
 	return cfg, nil
+}
+
+func withIdentitySuffix(value, identity string) string {
+	return strings.TrimRight(value, "-") + "-" + identity
 }
 
 func validateMetricsAddress(address string) error {

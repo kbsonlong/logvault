@@ -125,7 +125,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 		}
 	}()
 
-	prefix := objectPrefix(state.PartitionDate, state.Committed.AttemptID) + "data/"
+	prefix := stateObjectPrefix(state) + "data/"
 	seen := make(map[string]struct{}, len(manifest.Files))
 	for _, entry := range manifest.Files {
 		relative, err := restoreRelativePath(entry.Key, prefix)

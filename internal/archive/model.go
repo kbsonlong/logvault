@@ -45,6 +45,7 @@ type State struct {
 	PartitionID          string                         `json:"partition_id"`
 	Region               string                         `json:"region"`
 	PartitionDate        string                         `json:"partition_date"`
+	ObjectPrefix         string                         `json:"object_prefix,omitempty"`
 	Status               Status                         `json:"status"`
 	ActiveAttemptID      string                         `json:"active_attempt_id,omitempty"`
 	ActiveSourceInstance string                         `json:"active_source_instance,omitempty"`
