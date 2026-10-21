@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 type CompletenessProof struct {
@@ -31,13 +33,14 @@ type CompletenessVerifier interface {
 }
 
 type Config struct {
-	Region           string
-	SourceInstance   string
-	SnapshotRoot     string
-	RetentionDays    int
-	UploadPartSize   int64
-	AllowReplacement bool
-	Clock            func() time.Time
+	Region                  string
+	SourceInstance          string
+	SnapshotRoot            string
+	RetentionDays           int
+	UploadPartSize          int64
+	LocalReadBytesPerSecond int64
+	AllowReplacement        bool
+	Clock                   func() time.Time
 }
 
 const (
@@ -75,6 +78,9 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		cancelLeaseCtx()
 	}()
 	ctx = leaseCtx
+	if s.Config.LocalReadBytesPerSecond > 0 {
+		ctx = withLocalReadLimiter(ctx, rate.NewLimiter(rate.Limit(s.Config.LocalReadBytesPerSecond), localReadLimiterBurst))
+	}
 
 	// A durable commit decision always wins over the source selected by this
 	// invocation. Finish that exact attempt before considering source changes.
@@ -399,7 +405,7 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 		return ObjectRef{}, err
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, input); err != nil {
+	if _, err := io.Copy(hash, localReadLimited(ctx, input)); err != nil {
 		_ = input.Close()
 		return ObjectRef{}, fmt.Errorf("hash snapshot file %s: %w", file.key, err)
 	}
@@ -415,7 +421,7 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 	if err != nil {
 		return ObjectRef{}, err
 	}
-	ref, putErr := s.Objects.PutImmutable(ctx, key, input, file.info.Size(), digest, retainUntil)
+	ref, putErr := s.Objects.PutImmutable(ctx, key, localReadLimited(ctx, input), file.info.Size(), digest, retainUntil)
 	closeErr := input.Close()
 	if putErr != nil {
 		return ObjectRef{}, fmt.Errorf("upload %s: %w", file.key, putErr)
@@ -430,7 +436,7 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 	}
 	defer body.Close()
 	remoteHash := sha256.New()
-	if _, err := io.Copy(remoteHash, body); err != nil {
+	if _, err := io.Copy(remoteHash, localReadLimited(ctx, body)); err != nil {
 		return ObjectRef{}, fmt.Errorf("verify uploaded object %s: %w", ref.Key, err)
 	}
 	if hex.EncodeToString(remoteHash.Sum(nil)) != ref.SHA256 || actual.Size != ref.Size {
@@ -475,7 +481,7 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 			body, ref, getErr := s.Objects.Get(ctx, checkpoint.Key, "")
 			if getErr == nil {
 				actualHash := sha256.New()
-				actualSize, copyErr := io.Copy(actualHash, body)
+				actualSize, copyErr := io.Copy(actualHash, localReadLimited(ctx, body))
 				closeErr := body.Close()
 				if copyErr != nil || closeErr != nil {
 					return ObjectRef{}, errors.Join(copyErr, closeErr)
@@ -523,7 +529,8 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 		if part, ok := completed[number]; ok && part.Size == partSize && part.ETag != "" {
 			continue
 		}
-		part, err := store.UploadMultipartPart(ctx, checkpoint, number, io.NewSectionReader(file, offset, partSize), partSize)
+		partBody := io.NewSectionReader(file, offset, partSize)
+		part, err := store.UploadMultipartPart(ctx, checkpoint, number, localReadLimited(ctx, partBody), partSize)
 		if err != nil {
 			return ObjectRef{}, fmt.Errorf("upload multipart part %d for %s: %w", number, path, err)
 		}
@@ -548,7 +555,7 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 		return ObjectRef{}, fmt.Errorf("read completed object version %s: %w", ref.Key, err)
 	}
 	remoteHash := sha256.New()
-	_, copyErr := io.Copy(remoteHash, body)
+	_, copyErr := io.Copy(remoteHash, localReadLimited(ctx, body))
 	closeErr := body.Close()
 	if copyErr != nil || closeErr != nil {
 		return ObjectRef{}, errors.Join(copyErr, closeErr)
@@ -719,6 +726,9 @@ func (s *Service) validate(date string) error {
 	}
 	if s.Config.UploadPartSize != 0 && (s.Config.UploadPartSize < minS3UploadPartSize || s.Config.UploadPartSize > maxS3UploadPartSize) {
 		return fmt.Errorf("multipart part size must be between %d and %d bytes", minS3UploadPartSize, maxS3UploadPartSize)
+	}
+	if s.Config.LocalReadBytesPerSecond < 0 {
+		return errors.New("local read rate must be zero (unlimited) or positive")
 	}
 	parsed, err := time.Parse("20060102", date)
 	if err != nil || parsed.Format("20060102") != date {

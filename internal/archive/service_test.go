@@ -58,6 +58,15 @@ func TestArchiveCommitsVerifiedSnapshotAndCleansIt(t *testing.T) {
 	}
 }
 
+func TestArchiveRejectsNegativeLocalReadRate(t *testing.T) {
+	root := t.TempDir()
+	service := testService(root, &testSnapshotSource{root: root}, newTestStateStore(), newTestObjectStore())
+	service.Config.LocalReadBytesPerSecond = -1
+	if _, err := service.Archive(context.Background(), "20261019"); err == nil || !strings.Contains(err.Error(), "local read rate") {
+		t.Fatalf("Archive with negative local read rate = %v, want validation error", err)
+	}
+}
+
 func TestArchiveUploadFailurePreservesSnapshot(t *testing.T) {
 	root := t.TempDir()
 	source := &testSnapshotSource{root: root}
