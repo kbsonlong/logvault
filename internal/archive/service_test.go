@@ -203,89 +203,6 @@ func TestArchiveUploadFailurePreservesSnapshot(t *testing.T) {
 	}
 }
 
-func TestArchiveReplacementRequiresLateDataProofWithoutMutatingCommit(t *testing.T) {
-	root := t.TempDir()
-	source := &testSnapshotSource{root: root}
-	states := newTestStateStore()
-	objects := newTestObjectStore()
-	service := testService(root, source, states, objects)
-
-	if _, err := service.Archive(context.Background(), "20261019"); err != nil {
-		t.Fatal(err)
-	}
-	before, _, err := states.Load(context.Background(), "us-east-1/20261019")
-	if err != nil {
-		t.Fatal(err)
-	}
-	service.Config.AllowReplacement = true
-	service.Completeness = testCompleteness{}
-
-	got, err := service.Archive(context.Background(), "20261019")
-	if !errors.Is(err, ErrLateDataNotVerified) {
-		t.Fatalf("replacement error = %v, want ErrLateDataNotVerified", err)
-	}
-	if got.Status != StatusNeedsReconciliation || got.CommittedGeneration != before.CommittedGeneration || got.Committed == nil || got.Committed.AttemptID != before.Committed.AttemptID {
-		t.Fatalf("rejected replacement did not return the authoritative commit: %+v", got)
-	}
-	after, _, err := states.Load(context.Background(), "us-east-1/20261019")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.Status != StatusNeedsReconciliation || after.CommittedGeneration != before.CommittedGeneration || after.Committed == nil || after.Committed.AttemptID != before.Committed.AttemptID {
-		t.Fatalf("rejected replacement did not persist reconciliation while preserving commit:\nbefore=%+v\nafter=%+v", before, after)
-	}
-	if source.created != 1 || len(objects.values) != 3 {
-		t.Fatalf("rejected replacement created artifacts: snapshots=%d objects=%d", source.created, len(objects.values))
-	}
-}
-
-func TestUnverifiedCompletenessBlocksAutomaticSourceSwitch(t *testing.T) {
-	rootA, rootB := t.TempDir(), t.TempDir()
-	states := newTestStateStore()
-	objects := newTestObjectStore()
-	sourceA := &testSnapshotSource{root: rootA}
-	serviceA := testService(rootA, sourceA, states, objects)
-	serviceA.Completeness = unverifiedCompleteness{}
-	state, err := serviceA.Archive(context.Background(), "20261019")
-	if !errors.Is(err, ErrNeedsReconciliation) || state.Status != StatusNeedsReconciliation || state.Committed != nil || sourceA.created != 0 {
-		t.Fatalf("unverified source did not require reconciliation: state=%+v snapshots=%d err=%v", state, sourceA.created, err)
-	}
-
-	sourceB := &testSnapshotSource{root: rootB}
-	serviceB := testService(rootB, sourceB, states, objects)
-	serviceB.Config.SourceInstance = "victoria-logs-b"
-	state, err = serviceB.Archive(context.Background(), "20261019")
-	if !errors.Is(err, ErrNeedsReconciliation) || state.Status != StatusNeedsReconciliation || sourceB.created != 0 {
-		t.Fatalf("source B bypassed reconciliation gate: state=%+v snapshots=%d err=%v", state, sourceB.created, err)
-	}
-}
-
-func TestArchiveReplacementCommitsWithLateDataProof(t *testing.T) {
-	root := t.TempDir()
-	source := &testSnapshotSource{root: root}
-	states := newTestStateStore()
-	objects := newTestObjectStore()
-	service := testService(root, source, states, objects)
-
-	if _, err := service.Archive(context.Background(), "20261019"); err != nil {
-		t.Fatal(err)
-	}
-	service.Config.AllowReplacement = true
-	service.Completeness = testCompleteness{lateDataRef: "ledger://late-data/20261019/batch-7"}
-
-	got, err := service.Archive(context.Background(), "20261019")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status != StatusCommitted || got.CommittedGeneration != 2 || got.Committed == nil || got.Committed.ArchiveGeneration != 2 {
-		t.Fatalf("replacement did not commit generation 2: %+v", got)
-	}
-	manifest := objects.values[got.Committed.Manifest.Key].content
-	if !bytes.Contains(manifest, []byte(`"late_data_ref":"ledger://late-data/20261019/batch-7"`)) {
-		t.Fatalf("replacement manifest does not retain its late-data ledger reference: %s", manifest)
-	}
-}
-
 func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	root := t.TempDir()
 	source := &testSnapshotSource{root: root, content: bytes.Repeat([]byte("p"), int(minS3UploadPartSize)+1)}
@@ -500,22 +417,8 @@ func testService(root string, source SnapshotSource, states StateStore, objects 
 			RetentionDays: 366, Clock: func() time.Time { return time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC) },
 		},
 		Source: source, States: states, Objects: objects,
-		Leases: testLeaseManager{}, Completeness: testCompleteness{},
+		Leases: testLeaseManager{},
 	}
-}
-
-type testCompleteness struct {
-	lateDataRef string
-}
-
-type unverifiedCompleteness struct{}
-
-func (unverifiedCompleteness) Verify(context.Context, string, string) (CompletenessProof, error) {
-	return CompletenessProof{LedgerRef: "ledger://batch/20261019", Verified: false}, nil
-}
-
-func (c testCompleteness) Verify(context.Context, string, string) (CompletenessProof, error) {
-	return CompletenessProof{LedgerRef: "ledger://batch/20261019", LateDataRef: c.lateDataRef, Verified: true}, nil
 }
 
 type testLeaseManager struct{}

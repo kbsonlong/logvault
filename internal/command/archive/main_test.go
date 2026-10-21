@@ -12,19 +12,17 @@ import (
 
 func testEnv() map[string]string {
 	return map[string]string{
-		"LOGVAULT_ARCHIVE_REGION":      "us-east-1",
-		"LOGVAULT_SOURCE_INSTANCE":     "vl-prod-a",
-		"LOGVAULT_SNAPSHOT_ROOT":       "/var/lib/victoria-logs/snapshots",
-		"LOGVAULT_VICTORIALOGS_URL":    "https://victoria-logs.example",
-		"LOGVAULT_ARCHIVE_BUCKET":      "archive-bucket",
-		"LOGVAULT_STATE_BUCKET":        "state-bucket",
-		"LOGVAULT_S3_REGION":           "us-east-1",
-		"LOGVAULT_S3_KMS_KEY_ID":       "arn:aws:kms:us-east-1:123456789012:key/key-id",
-		"LOGVAULT_RETENTION_DAYS":      "400",
-		"LOGVAULT_KUBE_NAMESPACE":      "logvault",
-		"LOGVAULT_LEASE_HOLDER":        "archive-worker-0",
-		"LOGVAULT_LEDGER_URL":          "https://ledger.example",
-		"LOGVAULT_LEDGER_BEARER_TOKEN": "secret-ledger-token",
+		"LOGVAULT_ARCHIVE_REGION":   "us-east-1",
+		"LOGVAULT_SOURCE_INSTANCE":  "vl-prod-a",
+		"LOGVAULT_SNAPSHOT_ROOT":    "/var/lib/victoria-logs/snapshots",
+		"LOGVAULT_VICTORIALOGS_URL": "https://victoria-logs.example",
+		"LOGVAULT_ARCHIVE_BUCKET":   "archive-bucket",
+		"LOGVAULT_STATE_BUCKET":     "state-bucket",
+		"LOGVAULT_S3_REGION":        "us-east-1",
+		"LOGVAULT_S3_KMS_KEY_ID":    "arn:aws:kms:us-east-1:123456789012:key/key-id",
+		"LOGVAULT_RETENTION_DAYS":   "400",
+		"LOGVAULT_KUBE_NAMESPACE":   "logvault",
+		"LOGVAULT_LEASE_HOLDER":     "archive-worker-0",
 	}
 }
 
@@ -51,10 +49,34 @@ func TestParseConfigRequiresValidPartitionAndAllRequiredSettings(t *testing.T) {
 		}
 	}
 
-	delete(values, "LOGVAULT_LEDGER_URL")
-	_, err = parseWithEnv(values, "--partition", "20240101")
-	if err == nil || !strings.Contains(err.Error(), "LOGVAULT_LEDGER_URL") {
-		t.Fatalf("missing required setting error = %v", err)
+}
+
+func TestParseConfigArchiveLeaderElection(t *testing.T) {
+	env := testEnv()
+	env["LOGVAULT_ARCHIVE_START_DATE"] = "20240101"
+	env["LOGVAULT_ARCHIVE_LEADER_ELECTION"] = "true"
+	cfg, err := parseWithEnv(env, "--schedule")
+	if err != nil {
+		t.Fatalf("parse leader scheduler config: %v", err)
+	}
+	if !cfg.leaderElection || !cfg.schedule {
+		t.Fatalf("unexpected leader scheduler config: %+v", cfg)
+	}
+
+}
+
+func TestParseConfigAcceptsStandardAWSRegionWithoutStaticCredentials(t *testing.T) {
+	values := testEnv()
+	delete(values, "LOGVAULT_S3_REGION")
+	values["AWS_REGION"] = "us-west-2"
+	delete(values, "LOGVAULT_S3_ACCESS_KEY")
+	delete(values, "LOGVAULT_S3_SECRET_KEY")
+	cfg, err := parseWithEnv(values, "--partition", "20240229")
+	if err != nil {
+		t.Fatalf("parse config with AWS_REGION and SDK credential chain: %v", err)
+	}
+	if cfg.s3Region != "us-west-2" || cfg.accessKey != "" || cfg.secretKey != "" {
+		t.Fatalf("unexpected S3 auth configuration: region=%q access key set=%t secret key set=%t", cfg.s3Region, cfg.accessKey != "", cfg.secretKey != "")
 	}
 }
 
@@ -79,7 +101,7 @@ func TestParseConfigRejectsUnsafeOrIncompleteSettings(t *testing.T) {
 			if err == nil {
 				t.Fatal("parseConfig succeeded; expected an error")
 			}
-			if strings.Contains(err.Error(), "secret-ledger-token") || strings.Contains(err.Error(), "super-secret-value") {
+			if strings.Contains(err.Error(), "super-secret-value") {
 				t.Fatalf("error leaked a secret: %v", err)
 			}
 		})
@@ -101,126 +123,6 @@ func TestParseConfigOptionalValues(t *testing.T) {
 	}
 	if cfg.vlogsAuthKey != "vl-auth" || cfg.s3Endpoint != "https://s3.example" || cfg.uploadRate != 1048576 || cfg.localReadRate != 2097152 || cfg.sessionToken != "session" {
 		t.Fatalf("optional values were not parsed: %+v", cfg)
-	}
-}
-
-func TestParseConfigUsesRemoteSnapshotSidecar(t *testing.T) {
-	env := testEnv()
-	delete(env, "LOGVAULT_SNAPSHOT_ROOT")
-	delete(env, "LOGVAULT_VICTORIALOGS_URL")
-	env["LOGVAULT_SIDECAR_API_URL"] = "http://127.0.0.1:9465"
-	env["LOGVAULT_SIDECAR_BEARER_TOKEN"] = "sidecar-token"
-	cfg, err := parseWithEnv(env, "--partition=20240101")
-	if err != nil {
-		t.Fatalf("parse remote sidecar config: %v", err)
-	}
-	if cfg.snapshotAPIURL != "http://127.0.0.1:9465" || cfg.snapshotAPIToken != "sidecar-token" || cfg.snapshotRoot != "" {
-		t.Fatalf("remote sidecar config was not parsed: %+v", cfg)
-	}
-
-	for name, change := range map[string]func(map[string]string){
-		"missing token":          func(values map[string]string) { delete(values, "LOGVAULT_SIDECAR_BEARER_TOKEN") },
-		"mixed local root":       func(values map[string]string) { values["LOGVAULT_SNAPSHOT_ROOT"] = "/snapshots" },
-		"non-loopback plaintext": func(values map[string]string) { values["LOGVAULT_SIDECAR_API_URL"] = "http://sidecar.internal:9465" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			values := testEnv()
-			delete(values, "LOGVAULT_SNAPSHOT_ROOT")
-			delete(values, "LOGVAULT_VICTORIALOGS_URL")
-			values["LOGVAULT_SIDECAR_API_URL"] = "http://127.0.0.1:9465"
-			values["LOGVAULT_SIDECAR_BEARER_TOKEN"] = "sidecar-token"
-			change(values)
-			if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
-				t.Fatal("parseConfig accepted invalid remote sidecar configuration")
-			}
-		})
-	}
-}
-
-func TestParseConfigSupportsRemoteSecondarySidecar(t *testing.T) {
-	env := testEnv()
-	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
-	env["LOGVAULT_SECONDARY_SIDECAR_API_URL"] = "https://sidecar-b.example"
-	env["LOGVAULT_SECONDARY_SIDECAR_BEARER_TOKEN"] = "sidecar-b-token"
-	cfg, err := parseWithEnv(env, "--partition=20240101")
-	if err != nil {
-		t.Fatalf("parse remote secondary sidecar: %v", err)
-	}
-	if cfg.secondarySnapshotAPIURL != "https://sidecar-b.example" || cfg.secondarySnapshotAPIToken != "sidecar-b-token" {
-		t.Fatalf("remote secondary sidecar config was not parsed: %+v", cfg)
-	}
-
-	env["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/snapshots-b"
-	if _, err := parseWithEnv(env, "--partition=20240101"); err == nil {
-		t.Fatal("parseConfig accepted mixed secondary local and sidecar modes")
-	}
-}
-
-func TestParseConfigSupportsRemoteSidecarStandbyWorker(t *testing.T) {
-	env := testEnv()
-	delete(env, "LOGVAULT_SNAPSHOT_ROOT")
-	delete(env, "LOGVAULT_VICTORIALOGS_URL")
-	env["LOGVAULT_SIDECAR_API_URL"] = "http://127.0.0.1:9465"
-	env["LOGVAULT_SIDECAR_BEARER_TOKEN"] = "sidecar-token"
-	env["LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"] = "http://victoria-logs-a:9428"
-	if _, err := parseWithEnv(env, "--partition=20240101"); err != nil {
-		t.Fatalf("parse remote standby sidecar config: %v", err)
-	}
-}
-
-func TestParseConfigOptionalSecondarySource(t *testing.T) {
-	env := testEnv()
-	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
-	env["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/var/lib/victoria-logs-b/snapshots"
-	env["LOGVAULT_SECONDARY_VICTORIALOGS_URL"] = "https://victoria-logs-b.example"
-	env["LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"] = "vl-b-auth"
-	cfg, err := parseWithEnv(env, "--partition=20240101")
-	if err != nil {
-		t.Fatalf("parse explicit secondary source: %v", err)
-	}
-	if cfg.secondarySource != "vl-prod-b" || cfg.secondarySnapshotRoot != "/var/lib/victoria-logs-b/snapshots" || cfg.secondaryVlogsURL != "https://victoria-logs-b.example" || cfg.secondaryAuthKey != "vl-b-auth" {
-		t.Fatalf("secondary source config was not parsed: %+v", cfg)
-	}
-
-	for _, change := range []func(map[string]string){
-		func(values map[string]string) { delete(values, "LOGVAULT_SECONDARY_SNAPSHOT_ROOT") },
-		func(values map[string]string) {
-			values["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = values["LOGVAULT_SOURCE_INSTANCE"]
-		},
-		func(values map[string]string) {
-			delete(values, "LOGVAULT_SECONDARY_SOURCE_INSTANCE")
-			delete(values, "LOGVAULT_SECONDARY_SNAPSHOT_ROOT")
-			delete(values, "LOGVAULT_SECONDARY_VICTORIALOGS_URL")
-			values["LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"] = "orphan-auth"
-		},
-	} {
-		values := testEnv()
-		values["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
-		values["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/var/lib/victoria-logs-b/snapshots"
-		values["LOGVAULT_SECONDARY_VICTORIALOGS_URL"] = "https://victoria-logs-b.example"
-		change(values)
-		if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
-			t.Fatal("parseConfig accepted an incomplete or ambiguous secondary source configuration")
-		}
-	}
-}
-
-func TestParseConfigRejectsStandbyWithDualRootSettings(t *testing.T) {
-	env := testEnv()
-	env["LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"] = "https://victoria-logs-a.example"
-	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
-	env["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/var/lib/victoria-logs-b/snapshots"
-	env["LOGVAULT_SECONDARY_VICTORIALOGS_URL"] = "https://victoria-logs-b.example"
-	if _, err := parseWithEnv(env, "--partition=20240101"); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
-		t.Fatalf("parseConfig accepted both standby and dual-root modes: %v", err)
-	}
-
-	delete(env, "LOGVAULT_SECONDARY_SOURCE_INSTANCE")
-	delete(env, "LOGVAULT_SECONDARY_SNAPSHOT_ROOT")
-	delete(env, "LOGVAULT_SECONDARY_VICTORIALOGS_URL")
-	cfg, err := parseWithEnv(env, "--partition=20240101")
-	if err != nil || cfg.standbyPreferredURL != "https://victoria-logs-a.example" {
-		t.Fatalf("parse standalone standby config: config=%+v error=%v", cfg, err)
 	}
 }
 
@@ -265,16 +167,20 @@ func TestParseConfigScheduleMode(t *testing.T) {
 	if !cfg.schedule || cfg.startDate != "20261001" || cfg.scheduleRunAt != 2*time.Hour {
 		t.Fatalf("unexpected schedule config: %+v", cfg)
 	}
+	if cfg.scheduleReferenceLocation == nil || cfg.scheduleReferenceLocation.String() != "UTC" {
+		t.Fatalf("default VictoriaLogs timezone = %v, want UTC", cfg.scheduleReferenceLocation)
+	}
 	if cfg.retryAttempts != 3 || cfg.retryBase != time.Second || cfg.retryMax != time.Minute {
 		t.Fatalf("unexpected default retries: attempts=%d base=%s max=%s", cfg.retryAttempts, cfg.retryBase, cfg.retryMax)
 	}
 
 	env["LOGVAULT_ARCHIVE_SCHEDULE_UTC"] = "03:15"
+	env["LOGVAULT_VICTORIALOGS_TIMEZONE"] = "Asia/Shanghai"
 	env["LOGVAULT_ARCHIVE_RETRY_ATTEMPTS"] = "5"
 	env["LOGVAULT_ARCHIVE_RETRY_BASE"] = "2s"
 	env["LOGVAULT_ARCHIVE_RETRY_MAX"] = "30s"
 	cfg, err = parseWithEnv(env, "--schedule")
-	if err != nil || cfg.scheduleRunAt != 3*time.Hour+15*time.Minute || cfg.retryAttempts != 5 || cfg.retryBase != 2*time.Second || cfg.retryMax != 30*time.Second {
+	if err != nil || cfg.scheduleRunAt != 3*time.Hour+15*time.Minute || cfg.retryAttempts != 5 || cfg.retryBase != 2*time.Second || cfg.retryMax != 30*time.Second || cfg.scheduleReferenceLocation.String() != "Asia/Shanghai" {
 		t.Fatalf("parse explicit UTC schedule: config=%+v error=%v", cfg, err)
 	}
 
@@ -293,6 +199,11 @@ func TestParseConfigScheduleMode(t *testing.T) {
 		{"invalid UTC time", func(values map[string]string) []string {
 			values["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
 			values["LOGVAULT_ARCHIVE_SCHEDULE_UTC"] = "2am"
+			return []string{"--schedule"}
+		}},
+		{"invalid VictoriaLogs timezone", func(values map[string]string) []string {
+			values["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+			values["LOGVAULT_VICTORIALOGS_TIMEZONE"] = "Mars/Olympus_Mons"
 			return []string{"--schedule"}
 		}},
 		{"retry max below base", func(values map[string]string) []string {

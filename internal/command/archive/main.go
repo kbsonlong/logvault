@@ -13,13 +13,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"logvault/internal/alert"
 	"logvault/internal/archive"
 	"logvault/internal/kubelease"
-	"logvault/internal/ledgerhttp"
 	"logvault/internal/s3store"
-	"logvault/internal/snapshotapi"
 	"logvault/internal/vlogs"
 )
 
@@ -28,6 +27,7 @@ type config struct {
 	schedule                  bool
 	startDate                 string
 	scheduleRunAt             time.Duration
+	scheduleReferenceLocation *time.Location
 	retryAttempts             int
 	retryBase                 time.Duration
 	retryMax                  time.Duration
@@ -36,15 +36,6 @@ type config struct {
 	snapshotRoot              string
 	vlogsURL                  string
 	vlogsAuthKey              string
-	snapshotAPIURL            string
-	snapshotAPIToken          string
-	secondarySource           string
-	secondarySnapshotRoot     string
-	secondaryVlogsURL         string
-	secondaryAuthKey          string
-	secondarySnapshotAPIURL   string
-	secondarySnapshotAPIToken string
-	standbyPreferredURL       string
 	archiveBucket             string
 	stateBucket               string
 	s3Region                  string
@@ -58,16 +49,22 @@ type config struct {
 	retentionDays             int
 	namespace                 string
 	leaseHolder               string
-	ledgerURL                 string
-	ledgerToken               string
 	alertWebhook              string
 	alertToken                string
 	metricsAddr               string
+	leaderElection            bool
 }
 
 // Run executes the archive subcommand with the caller's cancellation context.
 func Run(ctx context.Context, args []string, getenv func(string) string) error {
 	return runWithContext(ctx, args, getenv)
+}
+
+// Validate checks the configuration for an archive invocation without starting
+// the scheduler or changing any archive state.
+func Validate(args []string, getenv func(string) string) error {
+	_, err := parseConfig(args, getenv)
+	return err
 }
 
 func run(args []string, getenv func(string) string) error {
@@ -96,7 +93,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	if err != nil {
 		return errors.New("configure archive state store")
 	}
-	source, err := newSnapshotSource(cfg.snapshotAPIURL, cfg.snapshotAPIToken, cfg.vlogsURL, cfg.vlogsAuthKey, cfg.snapshotRoot)
+	source, err := vlogs.NewClient(cfg.vlogsURL, nil, cfg.vlogsAuthKey, cfg.snapshotRoot)
 	if err != nil {
 		return errors.New("configure VictoriaLogs snapshot source")
 	}
@@ -106,13 +103,6 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	})
 	if err != nil {
 		return errors.New("configure in-cluster archive lease")
-	}
-	completeness, err := ledgerhttp.NewVerifier(ledgerhttp.Config{
-		Endpoint: cfg.ledgerURL, BearerToken: cfg.ledgerToken,
-		HTTPClient: &http.Client{Timeout: 15 * time.Second},
-	})
-	if err != nil {
-		return errors.New("configure completeness ledger")
 	}
 	var notifier *alert.Webhook
 	if cfg.alertWebhook != "" {
@@ -129,44 +119,19 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		},
 		Source: source, Objects: archive.S3Objects{Store: archiveStore},
 		States: archive.S3StateStore{Store: stateStore}, Leases: leases,
-		Completeness: completeness,
 	}
 	var archiver archive.PartitionArchiver = &service
-	if cfg.standbyPreferredURL != "" {
-		probe, err := newVictoriaLogsHealthProbe(cfg.standbyPreferredURL, 3*time.Second)
-		if err != nil {
-			return errors.New("configure preferred VictoriaLogs health check")
-		}
-		localService := service
-		localService.Leases = standbyLeaseManager{leases: leases, preferredHealthy: probe.Healthy}
-		archiver = standbyArchiver{local: &localService, preferredHealthy: probe.Healthy}
-	} else if cfg.secondarySource != "" {
-		secondarySource, err := newSnapshotSource(cfg.secondarySnapshotAPIURL, cfg.secondarySnapshotAPIToken, cfg.secondaryVlogsURL, cfg.secondaryAuthKey, cfg.secondarySnapshotRoot)
-		if err != nil {
-			return errors.New("configure secondary VictoriaLogs snapshot source")
-		}
-		secondaryService := archive.Service{
-			Config: archive.Config{
-				Region: cfg.region, SourceInstance: cfg.secondarySource,
-				SnapshotRoot: cfg.secondarySnapshotRoot, RetentionDays: cfg.retentionDays,
-				LocalReadBytesPerSecond: cfg.localReadRate,
-			},
-			Source: secondarySource, Objects: archive.S3Objects{Store: archiveStore},
-			States: archive.S3StateStore{Store: stateStore}, Leases: leases,
-			Completeness: completeness,
-		}
-		probe, err := newVictoriaLogsHealthProbe(cfg.vlogsURL, 3*time.Second)
-		if err != nil {
-			return errors.New("configure primary VictoriaLogs health check")
-		}
-		archiver = preferredArchiver{primary: &service, secondary: &secondaryService, primaryHealthy: probe.Healthy}
-	}
 	if cfg.schedule {
 		metrics := &archive.SchedulerMetrics{}
 		scheduler := archive.Scheduler{
 			Archiver: archiver, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
-			RetryAttempts: cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
+			ScheduleLocation: cfg.scheduleReferenceLocation,
+			RetryAttempts:    cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
 			Metrics: metrics,
+			OnScheduleWarning: func(utcRun, referenceRun time.Time) {
+				fmt.Fprintf(os.Stderr, "logvault archive: WARN scheduled run crosses UTC date boundary: schedule_utc=%s utc_date=%s victorialogs_timezone=%s victorialogs_date=%s; confirm timezone and late-arrival policy\n",
+					utcRun.Format(time.RFC3339), utcRun.Format("20060102"), referenceRun.Location().String(), referenceRun.Format("20060102"))
+			},
 			OnFailure: func(partitionDate string, attempts int) {
 				fmt.Fprintf(os.Stderr, "logvault archive: scheduled partition %s failed after %d attempt(s)\n", partitionDate, attempts)
 				if notifier != nil {
@@ -176,9 +141,16 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 				}
 			},
 		}
+		if cfg.leaderElection {
+			probe, err := newVictoriaLogsHealthProbe(cfg.vlogsURL, 3*time.Second)
+			if err != nil {
+				return errors.New("configure local VictoriaLogs health check")
+			}
+			return runLeaderScheduler(ctx, leases, probe, &scheduler, cfg.metricsAddr)
+		}
 		return runScheduler(ctx, &scheduler, cfg.metricsAddr)
 	}
-	if _, err := archiver.Archive(ctx, cfg.partitionDate); err != nil && !errors.Is(err, archive.ErrPreferredSourceHealthy) {
+	if _, err := archiver.Archive(ctx, cfg.partitionDate); err != nil {
 		return errors.New("archive operation failed")
 	}
 	return nil
@@ -238,13 +210,6 @@ func (l *readyHTTPListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
-func newSnapshotSource(apiURL, apiToken, vlogsURL, authKey, snapshotRoot string) (archive.SnapshotSource, error) {
-	if apiURL != "" {
-		return snapshotapi.NewClient(apiURL, apiToken, nil)
-	}
-	return vlogs.NewClient(vlogsURL, nil, authKey, snapshotRoot)
-}
-
 func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if getenv == nil {
 		return config{}, errors.New("environment lookup is required")
@@ -291,6 +256,16 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, errors.New("LOGVAULT_ARCHIVE_RETRY_MAX must be at least LOGVAULT_ARCHIVE_RETRY_BASE")
 	}
 	cfg.schedule = *schedule
+	rawLeaderElection := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_LEADER_ELECTION"))
+	if rawLeaderElection != "" {
+		cfg.leaderElection, err = strconv.ParseBool(rawLeaderElection)
+		if err != nil {
+			return config{}, errors.New("LOGVAULT_ARCHIVE_LEADER_ELECTION must be true or false")
+		}
+	}
+	if cfg.leaderElection && !cfg.schedule {
+		return config{}, errors.New("archive leader election requires --schedule")
+	}
 	if cfg.schedule {
 		if cfg.startDate, err = get("LOGVAULT_ARCHIVE_START_DATE"); err != nil {
 			return config{}, err
@@ -307,6 +282,14 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 			return config{}, errors.New("LOGVAULT_ARCHIVE_SCHEDULE_UTC must use HH:MM UTC")
 		}
 		cfg.scheduleRunAt = time.Duration(parsedScheduleAt.Hour())*time.Hour + time.Duration(parsedScheduleAt.Minute())*time.Minute
+		referenceTimezone := strings.TrimSpace(getenv("LOGVAULT_VICTORIALOGS_TIMEZONE"))
+		if referenceTimezone == "" {
+			referenceTimezone = "UTC"
+		}
+		cfg.scheduleReferenceLocation, err = time.LoadLocation(referenceTimezone)
+		if err != nil {
+			return config{}, errors.New("LOGVAULT_VICTORIALOGS_TIMEZONE must be a valid IANA timezone")
+		}
 	}
 	if cfg.region, err = get("LOGVAULT_ARCHIVE_REGION"); err != nil {
 		return config{}, err
@@ -317,63 +300,8 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	cfg.snapshotRoot = strings.TrimSpace(getenv("LOGVAULT_SNAPSHOT_ROOT"))
 	cfg.vlogsURL = strings.TrimSpace(getenv("LOGVAULT_VICTORIALOGS_URL"))
 	cfg.vlogsAuthKey = strings.TrimSpace(getenv("LOGVAULT_VICTORIALOGS_AUTH_KEY"))
-	cfg.snapshotAPIURL = strings.TrimSpace(getenv("LOGVAULT_SIDECAR_API_URL"))
-	cfg.snapshotAPIToken = strings.TrimSpace(getenv("LOGVAULT_SIDECAR_BEARER_TOKEN"))
-	if cfg.snapshotAPIURL == "" {
-		if cfg.snapshotRoot == "" || cfg.vlogsURL == "" {
-			return config{}, errors.New("local snapshot mode requires LOGVAULT_SNAPSHOT_ROOT and LOGVAULT_VICTORIALOGS_URL")
-		}
-		if cfg.snapshotAPIToken != "" {
-			return config{}, errors.New("sidecar bearer token requires LOGVAULT_SIDECAR_API_URL")
-		}
-	} else {
-		if cfg.snapshotRoot != "" || cfg.snapshotAPIToken == "" {
-			return config{}, errors.New("sidecar API mode requires LOGVAULT_SIDECAR_BEARER_TOKEN and forbids LOGVAULT_SNAPSHOT_ROOT")
-		}
-		if cfg.vlogsAuthKey != "" {
-			return config{}, errors.New("VictoriaLogs auth key belongs in the snapshot sidecar")
-		}
-		if _, err := snapshotapi.NewClient(cfg.snapshotAPIURL, cfg.snapshotAPIToken, nil); err != nil {
-			return config{}, errors.New("invalid snapshot sidecar API configuration")
-		}
-	}
-	cfg.secondarySource = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SOURCE_INSTANCE"))
-	cfg.secondarySnapshotRoot = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SNAPSHOT_ROOT"))
-	cfg.secondaryVlogsURL = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_URL"))
-	cfg.secondaryAuthKey = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"))
-	cfg.secondarySnapshotAPIURL = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SIDECAR_API_URL"))
-	cfg.secondarySnapshotAPIToken = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SIDECAR_BEARER_TOKEN"))
-	cfg.standbyPreferredURL = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"))
-	secondaryPresent := cfg.secondarySource != "" || cfg.secondarySnapshotRoot != "" || cfg.secondaryVlogsURL != "" || cfg.secondaryAuthKey != "" || cfg.secondarySnapshotAPIURL != "" || cfg.secondarySnapshotAPIToken != ""
-	if !secondaryPresent && cfg.secondaryAuthKey != "" {
-		return config{}, errors.New("secondary VictoriaLogs auth key requires a configured secondary source")
-	}
-	if secondaryPresent {
-		localSecondary := cfg.secondarySnapshotRoot != "" || cfg.secondaryVlogsURL != "" || cfg.secondaryAuthKey != ""
-		remoteSecondary := cfg.secondarySnapshotAPIURL != "" || cfg.secondarySnapshotAPIToken != ""
-		if cfg.secondarySource == "" || localSecondary == remoteSecondary {
-			return config{}, errors.New("secondary source requires exactly one complete local or sidecar API configuration")
-		}
-		if localSecondary && (cfg.secondarySnapshotRoot == "" || cfg.secondaryVlogsURL == "") {
-			return config{}, errors.New("secondary local source requires snapshot root and VictoriaLogs URL")
-		}
-		if remoteSecondary {
-			if cfg.secondarySnapshotAPIURL == "" || cfg.secondarySnapshotAPIToken == "" || cfg.secondarySnapshotRoot != "" || cfg.secondaryAuthKey != "" {
-				return config{}, errors.New("secondary sidecar API mode requires URL and token and forbids local snapshot settings")
-			}
-			if _, err := snapshotapi.NewClient(cfg.secondarySnapshotAPIURL, cfg.secondarySnapshotAPIToken, nil); err != nil {
-				return config{}, errors.New("invalid secondary snapshot sidecar API configuration")
-			}
-		}
-	}
-	if secondaryPresent && cfg.vlogsURL == "" {
-		return config{}, errors.New("secondary source selection requires LOGVAULT_VICTORIALOGS_URL for the primary health probe")
-	}
-	if secondaryPresent && cfg.secondarySource == cfg.source {
-		return config{}, errors.New("primary and secondary source instances must differ")
-	}
-	if cfg.standbyPreferredURL != "" && secondaryPresent {
-		return config{}, errors.New("standby preferred URL cannot be combined with secondary source settings")
+	if cfg.snapshotRoot == "" || cfg.vlogsURL == "" {
+		return config{}, errors.New("local snapshot source requires LOGVAULT_SNAPSHOT_ROOT and LOGVAULT_VICTORIALOGS_URL")
 	}
 	if cfg.archiveBucket, err = get("LOGVAULT_ARCHIVE_BUCKET"); err != nil {
 		return config{}, err
@@ -384,8 +312,12 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if cfg.archiveBucket == cfg.stateBucket {
 		return config{}, errors.New("archive and state buckets must be different")
 	}
-	if cfg.s3Region, err = get("LOGVAULT_S3_REGION"); err != nil {
-		return config{}, err
+	cfg.s3Region = strings.TrimSpace(getenv("LOGVAULT_S3_REGION"))
+	if cfg.s3Region == "" {
+		cfg.s3Region = strings.TrimSpace(getenv("AWS_REGION"))
+	}
+	if cfg.s3Region == "" {
+		return config{}, errors.New("LOGVAULT_S3_REGION or AWS_REGION is required")
 	}
 	cfg.s3Endpoint = strings.TrimSpace(getenv("LOGVAULT_S3_ENDPOINT"))
 	cfg.accessKey = strings.TrimSpace(getenv("LOGVAULT_S3_ACCESS_KEY"))
@@ -418,17 +350,19 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if err != nil || cfg.retentionDays < 366 {
 		return config{}, errors.New("retention days must be an integer of at least 366")
 	}
-	if cfg.namespace, err = get("LOGVAULT_KUBE_NAMESPACE"); err != nil {
-		return config{}, err
+	cfg.namespace = strings.TrimSpace(getenv("POD_NAMESPACE"))
+	if cfg.namespace == "" {
+		cfg.namespace = strings.TrimSpace(getenv("LOGVAULT_KUBE_NAMESPACE"))
 	}
-	if cfg.leaseHolder, err = get("LOGVAULT_LEASE_HOLDER"); err != nil {
-		return config{}, err
+	if cfg.namespace == "" {
+		return config{}, errors.New("required setting POD_NAMESPACE or LOGVAULT_KUBE_NAMESPACE is missing")
 	}
-	if cfg.ledgerURL, err = get("LOGVAULT_LEDGER_URL"); err != nil {
-		return config{}, err
+	cfg.leaseHolder = strings.TrimSpace(getenv("POD_NAME"))
+	if cfg.leaseHolder == "" {
+		cfg.leaseHolder = strings.TrimSpace(getenv("LOGVAULT_LEASE_HOLDER"))
 	}
-	if cfg.ledgerToken, err = get("LOGVAULT_LEDGER_BEARER_TOKEN"); err != nil {
-		return config{}, err
+	if cfg.leaseHolder == "" {
+		return config{}, errors.New("required setting POD_NAME or LOGVAULT_LEASE_HOLDER is missing")
 	}
 	cfg.alertWebhook = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"))
 	cfg.alertToken = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"))

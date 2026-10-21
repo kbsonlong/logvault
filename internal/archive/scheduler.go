@@ -7,10 +7,6 @@ import (
 	"time"
 )
 
-// ErrPreferredSourceHealthy indicates that a standby worker intentionally
-// skipped a partition because its preferred source is healthy.
-var ErrPreferredSourceHealthy = errors.New("preferred archive source is healthy")
-
 // PartitionArchiver archives one UTC date partition.
 type PartitionArchiver interface {
 	Archive(ctx context.Context, partitionDate string) (State, error)
@@ -18,19 +14,20 @@ type PartitionArchiver interface {
 
 // Scheduler scans eligible UTC partitions and retries failed work. It does
 // not choose or compare VictoriaLogs sources; the configured Archiver remains
-// responsible for verifying the selected source against its completeness
-// ledger before committing.
+// responsible for archiving from its local VictoriaLogs instance.
 type Scheduler struct {
-	Archiver      PartitionArchiver
-	StartDate     string
-	RunAt         time.Duration
-	RetryAttempts int
-	RetryBase     time.Duration
-	RetryMax      time.Duration
-	Clock         func() time.Time
-	Sleep         func(context.Context, time.Duration) error
-	OnFailure     func(partitionDate string, attempt int)
-	Metrics       *SchedulerMetrics
+	Archiver          PartitionArchiver
+	StartDate         string
+	RunAt             time.Duration
+	ScheduleLocation  *time.Location
+	RetryAttempts     int
+	RetryBase         time.Duration
+	RetryMax          time.Duration
+	Clock             func() time.Time
+	Sleep             func(context.Context, time.Duration) error
+	OnFailure         func(partitionDate string, attempt int)
+	OnScheduleWarning func(utcRun, referenceRun time.Time)
+	Metrics           *SchedulerMetrics
 }
 
 // Run performs a catch-up sweep immediately, then starts one sweep each day
@@ -40,12 +37,24 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
+	previousCrossDate := false
 	for {
+		now := s.now()
+		utcRun := nextRun(now, s.RunAt)
+		referenceRun := utcRun.In(s.scheduleLocation())
+		crossDate := utcRun.Format("20060102") != referenceRun.Format("20060102")
+		if s.Metrics != nil {
+			s.Metrics.SetScheduleUTCDateMismatch(crossDate)
+		}
+		if crossDate && !previousCrossDate && s.OnScheduleWarning != nil {
+			s.OnScheduleWarning(utcRun, referenceRun)
+		}
+		previousCrossDate = crossDate
 		_ = s.RunOnce(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
-		delay := nextRun(s.now(), s.RunAt).Sub(s.now())
+		delay := utcRun.Sub(now)
 		if err := s.sleep(ctx, delay); err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -55,16 +64,24 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
-// RunOnce scans all dates whose partition end is at least 48 hours old.
+func (s *Scheduler) scheduleLocation() *time.Location {
+	if s.ScheduleLocation == nil {
+		return time.UTC
+	}
+	return s.ScheduleLocation
+}
+
+// RunOnce scans all UTC dates through yesterday (N-1).
 // Already committed partitions and intentional standby skips are successful.
 func (s *Scheduler) RunOnce(ctx context.Context) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
 	start, _ := time.Parse("20060102", s.StartDate)
-	// A UTC date partition ending at midnight becomes eligible after its end
-	// plus the 48-hour late-arrival window.
-	eligibleThrough := s.now().Add(-48 * time.Hour).UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+	// On UTC date N, archive through the previous UTC date (N-1). VictoriaLogs
+	// names daily partitions by UTC date, so the scheduler uses that same
+	// boundary regardless of the process host's local timezone.
+	eligibleThrough := s.now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
 	if eligibleThrough.Before(start) {
 		return nil
 	}
@@ -89,7 +106,7 @@ func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) 
 	for attempt := 1; attempt <= s.RetryAttempts; attempt++ {
 		_, err := s.Archiver.Archive(ctx, partitionDate)
 		result := schedulerAttemptFailure
-		succeeded := err == nil || errors.Is(err, ErrAlreadyCommitted) || errors.Is(err, ErrPreferredSourceHealthy)
+		succeeded := err == nil || errors.Is(err, ErrAlreadyCommitted)
 		if err == nil {
 			result = schedulerAttemptSuccess
 		} else if succeeded {

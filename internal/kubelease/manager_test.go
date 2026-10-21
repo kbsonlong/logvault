@@ -39,6 +39,31 @@ func TestLeaseNameStableAndDNSCompatible(t *testing.T) {
 	}
 }
 
+func TestHolderReturnsOnlyLiveLeaseHolder(t *testing.T) {
+	now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
+	client := fake.NewSimpleClientset(&coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: LeaseName("archive-leader"), Namespace: "logs"},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity:       pointer("vlogs-0/abcdef0123456789"),
+			LeaseDurationSeconds: pointer(int32(60)),
+			RenewTime:            microTimePointer(now),
+		},
+	})
+	manager, err := NewManager(client, Config{Namespace: "logs", Holder: "reader", Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := manager.Holder(context.Background(), "archive-leader")
+	if err != nil || holder != "vlogs-0/abcdef0123456789" {
+		t.Fatalf("Holder() = %q, %v", holder, err)
+	}
+	manager.cfg.Now = func() time.Time { return now.Add(time.Minute) }
+	holder, err = manager.Holder(context.Background(), "archive-leader")
+	if err != nil || holder != "" {
+		t.Fatalf("expired Holder() = %q, %v", holder, err)
+	}
+}
+
 func TestAcquireCreatesLeaseAndReleaseClearsHolder(t *testing.T) {
 	now := time.Date(2026, 10, 20, 2, 0, 0, 0, time.UTC)
 	client := fake.NewSimpleClientset()

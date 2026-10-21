@@ -19,19 +19,6 @@ import (
 	"golang.org/x/time/rate"
 )
 
-type CompletenessProof struct {
-	LedgerRef   string
-	LateDataRef string
-	Verified    bool
-}
-
-// CompletenessVerifier must compare the selected VictoriaLogs source against
-// an independent collector ledger. File checksums alone do not prove ingestion
-// completeness.
-type CompletenessVerifier interface {
-	Verify(ctx context.Context, partitionDate, sourceInstance string) (CompletenessProof, error)
-}
-
 type Config struct {
 	Region                  string
 	SourceInstance          string
@@ -39,7 +26,6 @@ type Config struct {
 	RetentionDays           int
 	UploadPartSize          int64
 	LocalReadBytesPerSecond int64
-	AllowReplacement        bool
 	Clock                   func() time.Time
 }
 
@@ -49,12 +35,11 @@ const (
 )
 
 type Service struct {
-	Config       Config
-	Source       SnapshotSource
-	Objects      ObjectStore
-	States       StateStore
-	Leases       LeaseManager
-	Completeness CompletenessVerifier
+	Config  Config
+	Source  SnapshotSource
+	Objects ObjectStore
+	States  StateStore
+	Leases  LeaseManager
 }
 
 func (s *Service) Archive(ctx context.Context, partitionDate string) (State, error) {
@@ -103,13 +88,10 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return existing, ErrNeedsReconciliation
 	}
 
-	// A routine retry must not mutate the authoritative committed state just
-	// to discover that this partition is already complete. A pending commit is
-	// different: the next holder must finish that durable decision first.
-	var proof CompletenessProof
-	proofVerified := false
 	if hasExisting {
-		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil && !s.Config.AllowReplacement {
+		// A committed partition is immutable. Late arrivals require an
+		// operator-driven reconciliation instead of an automatic replacement.
+		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil {
 			if existing.ActiveSourceInstance == s.Config.SourceInstance && len(existing.SnapshotPaths) > 0 {
 				cleaned, cleanupErr := s.cleanupSnapshots(ctx, existing)
 				if cleanupErr != nil {
@@ -118,19 +100,6 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 				existing = cleaned
 			}
 			return existing, ErrAlreadyCommitted
-		}
-		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil {
-			proof, err = s.Completeness.Verify(ctx, partitionDate, s.Config.SourceInstance)
-			if err != nil {
-				return existing, fmt.Errorf("verify replacement completeness: %w", err)
-			}
-			if !proof.Verified || proof.LedgerRef == "" {
-				return s.needsReconciliation(ctx, existing, existingETag, errors.New("completeness verifier returned no verified ledger proof"))
-			}
-			if proof.LateDataRef == "" {
-				return s.needsReconciliation(ctx, existing, existingETag, ErrLateDataNotVerified)
-			}
-			proofVerified = true
 		}
 	}
 
@@ -141,18 +110,8 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	if err := s.cleanupSupersededUploads(ctx, &state, &etag); err != nil {
 		return state, fmt.Errorf("clean superseded source uploads: %w", err)
 	}
-	if state.CommittedGeneration > 0 && !s.Config.AllowReplacement {
+	if state.CommittedGeneration > 0 {
 		return State{}, ErrAlreadyCommitted
-	}
-
-	if !proofVerified {
-		proof, err = s.Completeness.Verify(ctx, partitionDate, s.Config.SourceInstance)
-		if err != nil {
-			return s.fail(ctx, state, etag, fmt.Errorf("verify source completeness: %w", err))
-		}
-		if !proof.Verified || proof.LedgerRef == "" {
-			return s.needsReconciliation(ctx, state, etag, errors.New("completeness verifier returned no verified ledger proof"))
-		}
 	}
 
 	// A failed attempt keeps its snapshot until a commit exists. Reuse those
@@ -191,9 +150,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		Partition: partitionDate, PartitionID: partitionID,
 		SourceInstance: s.Config.SourceInstance, AttemptID: attemptID,
 		ArchiveGeneration: archiveGeneration, FencingToken: state.FencingToken,
-		SourceLedgerRef: proof.LedgerRef, RetainUntil: retainUntil,
-		LateDataRef: proof.LateDataRef,
-		Files:       []FileEntry{}, CreatedAt: s.now(),
+		RetainUntil: retainUntil, Files: []FileEntry{}, CreatedAt: s.now(),
 	}
 	for snapshotIndex, snapshotPath := range snapshotPaths {
 		files, walkErr := s.snapshotFiles(ctx, snapshotPath)
@@ -859,8 +816,8 @@ func (s *Service) validate(date string) error {
 	if s.Config.Region == "" || s.Config.SourceInstance == "" {
 		return errors.New("region and source instance are required")
 	}
-	if s.Source == nil || s.Objects == nil || s.States == nil || s.Leases == nil || s.Completeness == nil {
-		return errors.New("snapshot source, object store, state store, lease manager and completeness verifier are required")
+	if s.Source == nil || s.Objects == nil || s.States == nil || s.Leases == nil {
+		return errors.New("snapshot source, object store, state store and lease manager are required")
 	}
 	if s.Config.SnapshotRoot == "" {
 		if _, ok := s.Source.(SnapshotFileSource); !ok {

@@ -83,7 +83,7 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 					},
 					Source: source, Objects: objects,
 					States: S3StateStore{Store: stateStore},
-					Leases: testLeaseManager{}, Completeness: testCompleteness{},
+					Leases: testLeaseManager{},
 				}
 			}
 

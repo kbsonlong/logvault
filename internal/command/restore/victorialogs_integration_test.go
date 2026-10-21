@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +15,6 @@ import (
 
 	"logvault/internal/archive"
 	"logvault/internal/s3store"
-	"logvault/internal/snapshotapi"
 	"logvault/internal/vlogs"
 )
 
@@ -73,24 +71,14 @@ func TestVictoriaLogsMinIORestoreDrill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create VictoriaLogs snapshot client: %v", err)
 	}
-	handler, err := snapshotapi.NewHandler(source, snapshotRoot, "restore-drill-sidecar-token")
-	if err != nil {
-		t.Fatalf("create snapshot sidecar handler: %v", err)
-	}
-	sidecar := httptest.NewServer(handler)
-	defer sidecar.Close()
-	client, err := snapshotapi.NewClient(sidecar.URL, "restore-drill-sidecar-token", sidecar.Client())
-	if err != nil {
-		t.Fatalf("create remote snapshot client: %v", err)
-	}
 	service := archive.Service{
 		Config: archive.Config{
 			Region: identity, SourceInstance: "victoria-logs-restore-drill",
-			RetentionDays: 366,
+			SnapshotRoot: snapshotRoot, RetentionDays: 366,
 		},
-		Source: client, Objects: archive.S3Objects{Store: newStore(archiveBucket)},
+		Source: source, Objects: archive.S3Objects{Store: newStore(archiveBucket)},
 		States: archive.S3StateStore{Store: newStore(stateBucket)},
-		Leases: victoriaLogsDrillLeaseManager{}, Completeness: victoriaLogsDrillCompleteness{},
+		Leases: victoriaLogsDrillLeaseManager{},
 	}
 	committed, err := service.Archive(ctx, partitionDate)
 	if err != nil {
@@ -140,9 +128,3 @@ func (victoriaLogsDrillLease) Renew(context.Context) error   { return nil }
 func (victoriaLogsDrillLease) Release(context.Context) error { return nil }
 func (victoriaLogsDrillLease) Identity() string              { return "local-victorialogs-restore-drill" }
 func (victoriaLogsDrillLease) FenceToken() int64             { return 1 }
-
-type victoriaLogsDrillCompleteness struct{}
-
-func (victoriaLogsDrillCompleteness) Verify(context.Context, string, string) (archive.CompletenessProof, error) {
-	return archive.CompletenessProof{LedgerRef: "local-drill://victorialogs-partition", Verified: true}, nil
-}

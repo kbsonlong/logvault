@@ -125,7 +125,7 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 		},
 		Source: source, Objects: S3Objects{Store: archiveObjects},
 		States: S3StateStore{Store: stateObjects},
-		Leases: testLeaseManager{}, Completeness: testCompleteness{},
+		Leases: testLeaseManager{},
 	}
 	committed, err := service.Archive(ctx, partitionDate)
 	if err != nil {

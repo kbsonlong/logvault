@@ -11,13 +11,14 @@ import (
 // SchedulerMetrics records bounded-cardinality archive scheduler state.
 // It intentionally stores no error text, bucket names, source IDs, or tokens.
 type SchedulerMetrics struct {
-	mu              sync.RWMutex
-	successes       uint64
-	failures        uint64
-	skips           uint64
-	lastSuccess     time.Time
-	lastFailure     time.Time
-	activePartition string
+	mu                      sync.RWMutex
+	successes               uint64
+	failures                uint64
+	skips                   uint64
+	lastSuccess             time.Time
+	lastFailure             time.Time
+	activePartition         string
+	scheduleUTCDateMismatch bool
 }
 
 type schedulerAttemptResult uint8
@@ -45,6 +46,17 @@ func (m *SchedulerMetrics) EndPartition() {
 	}
 	m.mu.Lock()
 	m.activePartition = ""
+	m.mu.Unlock()
+}
+
+// SetScheduleUTCDateMismatch reports whether the next scheduled UTC instant
+// falls on a different calendar date in the configured VictoriaLogs timezone.
+func (m *SchedulerMetrics) SetScheduleUTCDateMismatch(mismatch bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.scheduleUTCDateMismatch = mismatch
 	m.mu.Unlock()
 }
 
@@ -83,11 +95,16 @@ func (m *SchedulerMetrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	successes, failures, skips := m.successes, m.failures, m.skips
 	lastSuccess, lastFailure := m.lastSuccess, m.lastFailure
 	active := m.activePartition
+	scheduleMismatch := m.scheduleUTCDateMismatch
 	m.mu.RUnlock()
 
 	activeDate := int64(0)
 	if active != "" {
 		activeDate, _ = strconv.ParseInt(active, 10, 64)
+	}
+	scheduleMismatchValue := 0
+	if scheduleMismatch {
+		scheduleMismatchValue = 1
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -96,6 +113,7 @@ func (m *SchedulerMetrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "# HELP logvault_archive_last_success_timestamp_seconds Unix timestamp of the last successful archive attempt, or 0 if none.\n# TYPE logvault_archive_last_success_timestamp_seconds gauge\nlogvault_archive_last_success_timestamp_seconds %s\n", unixSeconds(lastSuccess))
 	_, _ = fmt.Fprintf(w, "# HELP logvault_archive_last_failure_timestamp_seconds Unix timestamp of the last failed archive attempt, or 0 if none.\n# TYPE logvault_archive_last_failure_timestamp_seconds gauge\nlogvault_archive_last_failure_timestamp_seconds %s\n", unixSeconds(lastFailure))
 	_, _ = fmt.Fprintf(w, "# HELP logvault_archive_active_partition_date Active UTC partition date in YYYYMMDD form, or 0 when idle.\n# TYPE logvault_archive_active_partition_date gauge\nlogvault_archive_active_partition_date %d\n", activeDate)
+	_, _ = fmt.Fprintf(w, "# HELP logvault_archive_schedule_utc_date_mismatch 1 when the next UTC schedule run falls on a different calendar date in the configured VictoriaLogs timezone.\n# TYPE logvault_archive_schedule_utc_date_mismatch gauge\nlogvault_archive_schedule_utc_date_mismatch %d\n", scheduleMismatchValue)
 }
 
 func unixSeconds(at time.Time) string {

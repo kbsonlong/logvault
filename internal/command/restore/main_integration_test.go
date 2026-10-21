@@ -56,7 +56,7 @@ func TestMinIORestoreCommandDownloadsCommittedGeneration(t *testing.T) {
 	service := archive.Service{
 		Config: archive.Config{Region: fmt.Sprintf("integration-restore-%d", time.Now().UnixNano()), SourceInstance: "victoria-logs-a", SnapshotRoot: root, RetentionDays: 366},
 		Source: restoreSource{root: root, data: data}, Objects: objects, States: states,
-		Leases: restoreLeaseManager{}, Completeness: restoreCompleteness{},
+		Leases: restoreLeaseManager{},
 	}
 	partitionDate := time.Now().UTC().Add(-48 * time.Hour).Format("20060102")
 	committed, err := service.Archive(ctx, partitionDate)
@@ -128,9 +128,3 @@ func (restoreLease) Renew(context.Context) error   { return nil }
 func (restoreLease) Release(context.Context) error { return nil }
 func (restoreLease) Identity() string              { return "integration" }
 func (restoreLease) FenceToken() int64             { return 1 }
-
-type restoreCompleteness struct{}
-
-func (restoreCompleteness) Verify(context.Context, string, string) (archive.CompletenessProof, error) {
-	return archive.CompletenessProof{LedgerRef: "integration-ledger://batch", Verified: true}, nil
-}

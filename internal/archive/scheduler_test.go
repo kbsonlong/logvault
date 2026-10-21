@@ -3,12 +3,15 @@ package archive
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestSchedulerRunOnceUses48HourUTCWindowAndSkipsCommitted(t *testing.T) {
+func TestSchedulerRunOnceArchivesThroughPreviousUTCDateAndSkipsCommitted(t *testing.T) {
 	archiver := &schedulerTestArchiver{errorsByDate: map[string][]error{
 		"20261016": {ErrAlreadyCommitted},
 	}}
@@ -16,26 +19,9 @@ func TestSchedulerRunOnceUses48HourUTCWindowAndSkipsCommitted(t *testing.T) {
 	if err := scheduler.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"20261016", "20261017", "20261018"}
+	want := []string{"20261016", "20261017", "20261018", "20261019", "20261020"}
 	if !reflect.DeepEqual(archiver.dates, want) {
 		t.Fatalf("dates = %v, want %v", archiver.dates, want)
-	}
-}
-
-func TestSchedulerTreatsHealthyPreferredSourceAsSuccessfulSkip(t *testing.T) {
-	archiver := &schedulerTestArchiver{errorsByDate: map[string][]error{
-		"20261018": {ErrPreferredSourceHealthy},
-	}}
-	scheduler := testScheduler(archiver, "20261018", time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC))
-	scheduler.RetryAttempts = 3
-	var failures int
-	scheduler.OnFailure = func(string, int) { failures++ }
-	scheduler.Sleep = func(context.Context, time.Duration) error { t.Fatal("skip must not retry"); return nil }
-	if err := scheduler.RunOnce(context.Background()); err != nil {
-		t.Fatalf("healthy preferred source skip failed the sweep: %v", err)
-	}
-	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261019"}) || failures != 0 {
-		t.Fatalf("skip behavior: calls=%v failure alerts=%d", archiver.dates, failures)
 	}
 }
 
@@ -56,7 +42,7 @@ func TestSchedulerAlertsImmediatelyForReconciliation(t *testing.T) {
 	if err := scheduler.RunOnce(context.Background()); err == nil {
 		t.Fatal("reconciliation state did not fail the sweep")
 	}
-	if !reflect.DeepEqual(archiver.dates, []string{"20261018"}) || failures != 1 {
+	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261019", "20261020"}) || failures != 1 {
 		t.Fatalf("reconciliation was retried or not alerted: calls=%v failures=%d", archiver.dates, failures)
 	}
 }
@@ -77,7 +63,7 @@ func TestSchedulerRunOnceRetriesWithExponentialBackoff(t *testing.T) {
 	if !reflect.DeepEqual(delays, []time.Duration{time.Second, 2 * time.Second}) {
 		t.Fatalf("retry delays = %v, want [1s 2s]", delays)
 	}
-	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261018", "20261018"}) {
+	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261018", "20261018", "20261019", "20261020"}) {
 		t.Fatalf("archive attempts = %v, want three attempts for the same partition", archiver.dates)
 	}
 }
@@ -99,7 +85,7 @@ func TestSchedulerContinuesAfterPartitionExhaustsRetries(t *testing.T) {
 	if err := scheduler.RunOnce(context.Background()); err == nil {
 		t.Fatal("RunOnce succeeded despite an exhausted partition")
 	}
-	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261018", "20261018", "20261019"}) {
+	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261018", "20261018", "20261019", "20261020", "20261021"}) {
 		t.Fatalf("archive calls = %v, want failed date retries followed by the next date", archiver.dates)
 	}
 	if !reflect.DeepEqual(failed, []string{"20261018"}) {
@@ -130,8 +116,55 @@ func TestSchedulerRunCatchesUpThenStopsOnContextCancellation(t *testing.T) {
 	if err := scheduler.Run(ctx); err != nil {
 		t.Fatalf("Run returned on graceful cancellation: %v", err)
 	}
-	if !reflect.DeepEqual(archiver.dates, []string{"20261018"}) {
-		t.Fatalf("startup catch-up dates = %v, want [20261018]", archiver.dates)
+	if !reflect.DeepEqual(archiver.dates, []string{"20261018", "20261019", "20261020"}) {
+		t.Fatalf("startup catch-up dates = %v, want [20261018 20261019 20261020]", archiver.dates)
+	}
+}
+
+func TestSchedulerUsesPreviousUTCDateAtMidnightRegardlessOfClockLocation(t *testing.T) {
+	archiver := &schedulerTestArchiver{}
+	// This is 2026-10-21 00:15 UTC, represented in a +08:00 location.
+	now := time.Date(2026, 10, 21, 8, 15, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	scheduler := testScheduler(archiver, "20261018", now)
+	if err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"20261018", "20261019", "20261020"}
+	if !reflect.DeepEqual(archiver.dates, want) {
+		t.Fatalf("dates = %v, want previous UTC date boundary %v", archiver.dates, want)
+	}
+}
+
+func TestSchedulerWarnsAndSetsMetricWhenRunCrossesReferenceTimezoneDate(t *testing.T) {
+	archiver := &schedulerTestArchiver{}
+	metrics := &SchedulerMetrics{}
+	scheduler := testScheduler(archiver, "20261022", time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC))
+	scheduler.RunAt = 18 * time.Hour
+	scheduler.ScheduleLocation = time.FixedZone("UTC+8", 8*60*60)
+	scheduler.Metrics = metrics
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var warnings int
+	scheduler.OnScheduleWarning = func(utcRun, referenceRun time.Time) {
+		warnings++
+		if utcRun.Format("20060102") != "20261021" || referenceRun.Format("20060102") != "20261022" {
+			t.Errorf("unexpected crossed run dates: utc=%s reference=%s", utcRun, referenceRun)
+		}
+	}
+	scheduler.Sleep = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	if err := scheduler.Run(ctx); err != nil {
+		t.Fatalf("Run returned on graceful cancellation: %v", err)
+	}
+	if warnings != 1 {
+		t.Fatalf("schedule warnings = %d, want 1", warnings)
+	}
+	response := httptest.NewRecorder()
+	metrics.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(response.Body.String(), "logvault_archive_schedule_utc_date_mismatch 1") {
+		t.Fatalf("schedule mismatch metric missing: %s", response.Body.String())
 	}
 }
 

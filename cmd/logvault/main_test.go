@@ -11,10 +11,13 @@ func TestExecuteShowsTopLevelHelp(t *testing.T) {
 	if err := execute(context.Background(), []string{"--help"}, nil, nil, &output, &output); err != nil {
 		t.Fatalf("execute() error = %v", err)
 	}
-	for _, command := range []string{"archive", "sidecar", "ledger", "restore"} {
+	for _, command := range []string{"archive", "restore"} {
 		if !strings.Contains(output.String(), command) {
 			t.Errorf("help output does not include %q: %s", command, output.String())
 		}
+	}
+	if strings.Contains(output.String(), "sidecar") {
+		t.Errorf("top-level help exposes the obsolete sidecar command: %s", output.String())
 	}
 }
 

@@ -1,234 +1,166 @@
 # LogVault 架构与开发指南
 
-本文描述仓库当前实现的组件边界、归档与恢复主流程、核心不变量和日常开发方式。它以代码和部署样例为准；README 中的 PCI DSS 目标设计包含一些尚未实现或尚未生产验收的要求，不能把目标设计当成当前运行能力。
+本文对应当前仓库实现。LogVault 只负责把 VictoriaLogs 的日期分区快照完整归档到 S3，并支持验证后恢复。它不参与 Vector 到 VictoriaLogs 的采集确认，也不部署独立 Controller 或快照代理服务。
 
-## 1. 项目边界
+## 1. 运行模型
 
-LogVault 的目标是把 VictoriaLogs 的日期分区快照归档到 S3，并支持按权威提交恢复。当前仓库实现了归档命令、快照 Sidecar、S3 状态和对象存储、Kubernetes Lease、独立的完整性账本 HTTP 服务以及恢复命令。
+仓库构建一个 Cobra 可执行文件 `logvault`，包含两个子命令：
 
-仓库只构建一个 `logvault` 二进制，通过子命令选择一个进程角色。部署时通常仍会运行多个独立进程：Controller、VictoriaLogs Pod 内的 Sidecar 和 Ledger 服务各自使用同一镜像的不同子命令。单一二进制不代表这些角色共享进程、权限或生命周期。
+- `logvault archive --partition YYYYMMDD`：手动归档一个分区。
+- `logvault archive --schedule`：在 VictoriaLogs storage Pod 的独立 Archive 容器中运行调度器。
+- `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`：下载并验证已提交归档。
 
-当前尚未实现的是可信 receipt 生成端。Vector 不需要把日志发给 LogVault：Vector 仍将日志写入两个 VictoriaLogs；如果需要用 Ledger 证明采集覆盖，某个能观察 source 批次和 sink 投递结果的可信组件才需要向 Ledger 提交少量元数据（批次 ID、序号范围、摘要、目标 ACK），而不是原始日志。这个组件可以是 Vector 内的扩展，也可以是与 Vector 投递链路协同的独立适配器，具体边界尚待设计。`deploy/vector-file-source.toml` 只是 Vector 0.39.0 双写和 file-source ACK 设置样例，不会自动把 ACK 写入 Ledger。当前 Ledger writer 仍由调用方声明投递结果，因此 `verified` 只表示账本内收据、封账范围和投递声明满足规则，不是原始日志端到端无丢失证明。
+每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。多个 Archive 副本检查本地 VictoriaLogs 健康状态，然后竞争同一个 Kubernetes Lease；只有本地 VictoriaLogs 健康且持有 Lease 的进程执行调度和归档。副本自行选主，不配置固定主备地址。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
 
-## 2. 总体架构
+采集完整性属于 Vector 到 VictoriaLogs 的链路。LogVault 不读取 Vector checkpoint，也不接收 Vector receipt。其保证从 VictoriaLogs 创建出的快照开始：逐文件计算 SHA-256，将对象写入 S3，按精确对象版本复读并校验，最后提交 Manifest 和 Commit。`verified` 只表示归档快照字节经过校验，不代表上游日志采集无丢失。
+
+## 2. 总体结构
 
 ```mermaid
 flowchart LR
-    V[Vector file source\n持久化 checkpoint / 双 sink] --> A[VictoriaLogs A\n独立 PVC]
-    V --> B[VictoriaLogs B\n独立 PVC]
-    E[可信 receipt 生成端\n未来组件 / 可选适配器]
-    A -. 投递结果 .-> E
-    B -. 投递结果 .-> E
-
-    subgraph LP[LogVault 进程 / 统一 logvault 二进制]
-      C[archive 子命令\n归档状态机与调度]
-      S[sidecar 子命令\n快照 HTTP API]
-      L[ledger 子命令\n收据与 proof HTTP API]
-      R[restore 子命令\n校验并下载]
-    end
-
-    A --> S
-    B --> S
-    C -->|Bearer + HTTPS / Range| S
-    C -->|按分区获取与续约| K[Kubernetes Lease]
-    C -->|读取 proof| L
-    E -. 仅收据元数据 .-> L
-    L -->|ETag CAS| M[(可变 Ledger 状态 Bucket)]
-    C -->|ETag CAS| Q[(可变 Archive 状态 Bucket)]
-    C -->|不可变版本 / Object Lock| O[(归档 S3 Bucket)]
-    R -->|读权威状态和精确对象版本| Q
-    R -->|验证 Manifest / Commit / SHA-256| O
+  V[Vector] --> VL[VictoriaLogs storage Pod]
+  subgraph Pod[每个 VictoriaLogs Pod]
+    VL -->|本地管理 API| A[logvault archive]
+    PVC[(共享快照 PVC)] --- VL
+    PVC --- A
+    A -->|本地健康检查| VL
+  end
+  A -->|竞争 leader Lease| K[Kubernetes API]
+  A -->|条件写状态 / 恢复检查点| ST[(可变 S3 State Bucket)]
+  A -->|不可变数据 / Manifest / Commit| S3[(启用版本控制与 Object Lock 的 S3 Bucket)]
+  R[logvault restore] -->|读取权威状态| ST
+  R -->|按版本下载并校验| S3
 ```
 
-数据原则上留在各自 Region。远端 Sidecar 部署模式下，归档 Controller 不挂载 VictoriaLogs PVC；它通过 Sidecar 的认证 API 获取快照清单和文件范围。同进程双根目录模式则要求 Archive 进程可访问两份快照根目录。Sidecar 与对应 VictoriaLogs 容器共享 Pod 内的快照卷和 Pod 身份，但远端 Controller 使用自己的 Kubernetes 与 S3 身份。
+数据留在各自 VictoriaLogs Pod 的 PVC 上，归档进程直接读本地快照；只有归档对象和状态写入 S3。生产部署应将 Archive 容器放在拥有目标 VictoriaLogs 数据的 Pod 内，并给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
 
 ## 3. 组件职责
 
-| 组件 | 代码位置 | 负责什么 | 不负责什么 |
-|---|---|---|---|
-| Cobra CLI | `cmd/logvault` | 唯一可执行入口、信号取消、子命令分派 | 业务状态机 |
-| Archive command | `internal/command/archive` | 读取配置，组合 Lease、账本 verifier、VictoriaLogs source、S3 adapter、调度器和告警 | 通用归档规则本身 |
-| Archive core | `internal/archive` | 分区归档状态机、快照读取、SHA-256、Manifest、提交修复、恢复、调度和指标 | 具体云 SDK 或 Vector 接入 |
-| Snapshot Sidecar | `internal/command/sidecar`、`internal/snapshotapi`、`internal/vlogs` | 调用 VictoriaLogs 快照 API；受控地列举、创建、读取和删除快照文件 | S3、Ledger、Lease 和归档提交 |
-| S3 store | `internal/s3store` | 不可变对象、精确版本读、Object Lock 元数据、条件写、可恢复 multipart、上传速率限制 | 归档状态语义 |
-| Archive state adapter | `internal/archive/s3_adapters.go` | 把归档 state 通过独立可变 Bucket 的 ETag 条件写入实现 CAS | 跨对象事务 |
-| Lease manager | `internal/kubelease` | 每个 `region/date` 获取、续约、释放 Kubernetes Lease；租约丢失时取消任务 | 持久化提交决定或 S3 事务 |
-| Ledger service | `internal/command/ledger`、`internal/ledger` | 认证收据、封账和 proof API；用 S3 ETag CAS 持久化每日期状态 | 接收原始日志、判断 writer 声明是否真实 |
-| Ledger client | `internal/ledgerhttp` | Archive 读取 proof；提供可信 receipt 生成端写 receipt/seal 的 HTTP 客户端 | 观察 Vector ACK 或生成 receipt 的适配器 |
-| Restore command | `internal/command/restore`、`internal/archive/restore.go` | 定位权威 generation、验证对象版本与校验和、写入新的隔离目录 | 覆盖在线 VictoriaLogs 数据目录或启动恢复实例 |
-| Alert webhook | `internal/alert` | 重试耗尽时发送经过字段限制的告警事件 | 通用错误转发或原始日志传输 |
+| 组件 | 代码 | 职责 |
+|---|---|---|
+| CLI | `cmd/logvault` | 信号处理、Cobra 子命令注册与分派 |
+| Archive command | `internal/command/archive` | 配置解析、S3/VictoriaLogs/Kubernetes 依赖装配、健康检查、leader 选举与调度启动 |
+| Archive core | `internal/archive` | 分区状态机、快照枚举、文件哈希、上传、Manifest/Commit、故障恢复、恢复下载和调度指标 |
+| VictoriaLogs adapter | `internal/vlogs` | 调用 VictoriaLogs 分区快照管理 API，并访问本地快照目录 |
+| S3 adapter | `internal/s3store`、`internal/archive/s3_adapters.go` | AWS SDK 凭证链、对象版本、Object Lock、条件写、multipart 与状态 CAS |
+| Kubernetes Lease | `internal/kubelease` | 创建、获取、续约、释放 Lease；Lease 丢失时取消持有者上下文 |
+| Restore command | `internal/command/restore` | 解析分区参数、装配 S3 并调用恢复校验流程 |
+| Alert webhook | `internal/alert` | 调度重试耗尽后发送受限字段的失败通知 |
 
-## 4. 进程与部署模型
+开发时先在 `internal` 中实现并测试领域行为，再通过 `internal/command` 装配外部依赖。CLI 子命令保持薄层，不要把状态机或 S3 规则写进 Cobra 配置。
 
-```text
-同一个镜像：/usr/local/bin/logvault
-  logvault archive --schedule   -> Controller / Worker 进程
-  logvault sidecar              -> VictoriaLogs Pod 中的快照 Sidecar
-  logvault ledger               -> 独立账本 HTTP 服务
-  logvault restore ...          -> 一次性恢复操作
-```
+## 4. 归档时序
 
-命令需要各自的环境变量和权限。不要因为它们由同一二进制构建，就把 Sidecar 的卷访问权限、Ledger writer token、Controller 的 S3/Lease 权限合并到一个 Pod。`deploy/archive-controller.yaml` 仅是 Controller Deployment 示例；仓库没有完整的 Ledger、Sidecar、Service、NetworkPolicy 或云 IAM 生产部署清单。
-
-归档可运行在两种 A/B 模式：
-
-1. **同进程双根目录**：一个 Archive 进程可以读取 A、B 两套本地快照目录。A 为首选；切换前需要检查 A 的健康状态并由所选来源分别通过 Ledger proof。此模式要求同一进程能访问两份快照存储。
-2. **双 Worker**：A、B 各自运行 Archive Worker，只挂载自己的 PVC；两者共享 Region/分区身份、Lease、状态 Bucket、归档 Bucket 和 Ledger 视图，Lease holder 不同。B 先探测 A；A 健康时 B 跳过，A 不健康时 B 才尝试从自己的 PVC 归档。
-
-两种模式互斥。双 Worker 的健康检查是时间点判断：A 的 `/metrics` 可达不等于 A 能成功完成归档，也不能提供跨健康检查的原子故障切换。该模式目前是命令级 Worker 行为，不是自定义 Kubernetes Controller。
-
-## 5. 归档核心流程
-
-调度器在启动时补扫，从配置的起始日期处理分区结束至少 48 小时的日期；之后按 UTC 每日运行。单分区 `logvault archive --partition YYYYMMDD` 与调度器最终调用同一个归档服务。
+调度在 UTC 日期 N 归档至 N-1。启动时从配置的起始日期补扫到昨天，之后按设定的 UTC 时间每日运行。VictoriaLogs timezone 用于检测计划运行时刻是否跨越到不同日历日期：发生跨日时记录 WARN，并把 `logvault_archive_schedule_utc_date_mismatch` 指标置为 1，便于管理员告警并核对配置。这个检查不改变 N-1 归档规则。
 
 ```mermaid
 sequenceDiagram
-    participant W as Archive Worker
-    participant K as Kubernetes Lease
-    participant S as State Bucket
-    participant V as "Sidecar / VictoriaLogs"
-    participant L as Ledger proof API
-    participant A as Archive S3 Bucket
+  participant P as Archive Pod
+  participant V as 本地 VictoriaLogs
+  participant K as Kubernetes Lease
+  participant T as State Bucket
+  participant S as Archive Bucket
 
-    W->>K: Acquire partition Lease
-    K-->>W: Lease context + fencing token
-    W->>S: Load state and ETag
-    W->>L: Verify(region date, source instance)
-    L-->>W: proof + ledger reference
-    W->>V: Create snapshot And list files ;
-    W->>S: CAS SNAPSHOTTED / UPLOADING + checkpoints
-    loop Each snapshot file
-      W->>V: Read file using bounded ranges
-      W->>A: Multipart upload with checksum and retention
-      A-->>W: Object version and checksum metadata
-      W->>S: CAS upload progress / object reference
-    end
-    W->>A: Put immutable manifest
-    W->>S: CAS pending commit decision
-    W->>A: Put immutable commit marker
-    W->>S: CAS committed generation
-    W->>V: Delete snapshots after commit
-    W->>S: CAS cleanup result
-    W->>K: Release Lease
+  P->>V: GET /metrics 健康检查
+  P->>K: 竞争共享 leader Lease
+  K-->>P: 获得 Lease
+  P->>V: 再次确认本地端点健康
+  P->>K: 获取分区 Lease
+  P->>T: 读取分区状态与 ETag
+  P->>V: 创建日期快照并读取本地文件
+  P->>T: CAS 保存快照状态与 multipart 检查点
+  loop 每个快照文件
+    P->>S: 上传不可变对象
+    S-->>P: 对象版本
+    P->>S: 按精确版本复读并校验大小和 SHA-256
+    P->>T: CAS 记录上传进度
+  end
+  P->>S: 写入 Manifest
+  P->>T: CAS 持久化 pending commit 决策
+  P->>S: 写入 Commit marker
+  P->>T: CAS 标记权威 generation 已提交
+  P->>V: 清理快照
 ```
 
-常见状态路径为 `LOCKED → SNAPSHOTTED → UPLOADING → VERIFIED → UPLOADED → COMMIT_DECIDED → COMMITTED`。异常可能产生 `FAILED` 或 `NEEDS_RECONCILIATION`；`PENDING` 也在状态模型中定义。状态模型见 `internal/archive/model.go`，转移和修复逻辑见 `internal/archive/service.go`。
+核心不变量：
 
-关键不变量：
+1. 健康检查通过后才参与选主；获胜后再次检查。VictoriaLogs 不健康、Lease 失效或进程收到 SIGTERM 时，取消调度与当前任务。
+2. Leader Lease 负责选择运行调度的副本；分区 Lease 负责同一分区互斥；State Bucket 的 ETag CAS 负责持久化并发保护。三者不能互相替代。
+3. 归档对象不可变。状态 Bucket 必须支持条件写且不能启用阻止覆盖的默认 Object Lock；归档 Bucket 启用版本控制和 Object Lock。
+4. multipart 上传进度写入状态对象。进程重启后通过 S3 `ListParts` 对账；上传中断不能被当作已提交归档。
+5. `COMMIT_DECIDED` 是持久化决定。恢复者必须完成同一 Manifest、Commit 与 generation，不能在恢复时切换 attempt。
+6. 已提交分区不可由普通重试覆盖。迟到数据的补档/替换需要人工制定并执行独立运维流程；当前实现不会自动判断迟到数据或替换权威 generation。
+7. Restore 只读取状态中权威 generation 引用的对象版本，校验 Commit、Manifest、大小和 SHA-256，并写入一个不存在的新目录；不覆盖在线 VictoriaLogs 数据目录。
 
-- 先获得分区 Lease，再改变对应归档状态；Lease 续约失败会取消持有者的工作。
-- Lease 负责降低同分区并发；真正的持久化并发保护由状态 Bucket 的 ETag CAS 提供。二者不可互相替代。
-- 首次归档与替换归档都要验证所选来源的 completeness proof。替换已提交分区还必须有 `late_data_ref`，否则进入人工 reconciliation，不覆盖已有提交。
-- 上传过程保存 multipart checkpoint；重启后以 S3 `ListParts` 结果对账。快照和未完成上传在提交前不能被当作已完成归档清理。
-- Manifest 保存来源、attempt、generation、fencing token、账本引用、文件路径、大小、SHA-256、对象版本及保留截止时间。
-- `COMMIT_DECIDED` 是持久化提交决定。进程在写 `commit.json` 前后失败时，下一持有者先修复同一 pending commit，不能擅自换来源或换 attempt。
-- 恢复只读状态指向的 committed generation，并按 Manifest 中的精确 S3 version ID 读取；恢复先写临时目录，全部验证成功后再发布新目录。
-- 任何失败都不能让未完成的快照被误删，也不能让未验证的数据成为权威 generation。
+## 5. 状态与对象布局
 
-归档对象位于 `partition=<date>/attempt=<id>/` 前缀下，文件位于 `data/` 子路径；同一 attempt 还写入 `manifest.json` 和 `commit.json`。状态对象位于独立可变状态 Bucket，key 使用分区 ID 的 SHA-256 摘要。归档 Bucket 与状态 Bucket 必须分开：前者启用版本控制和 S3 Object Lock，后者需要支持条件更新，不能启用会阻断覆盖的默认 Compliance retention。
+归档状态包含分区、活动 attempt、来源实例、fencing token、generation、multipart 检查点、待提交决定和清理结果。状态定义在 `internal/archive/model.go`，归档流程位于 `internal/archive/service.go`。
 
-## 6. 快照 Sidecar 与文件传输
+S3 数据对象按如下结构组织：
 
-Sidecar 调用 VictoriaLogs 内部 partition snapshot create/list/delete API，并将快照路径限制在配置的存储根目录。Controller 侧 `snapshotapi.Client` 使用 Bearer token；非 loopback HTTP 被拒绝，远程连接必须 HTTPS，并且客户端不跟随重定向以避免跨主机转发 token。
+```text
+partition=<YYYYMMDD>/attempt=<id>/data/<snapshot-index>/<relative-path>
+partition=<YYYYMMDD>/attempt=<id>/manifest.json
+partition=<YYYYMMDD>/attempt=<id>/commit.json
+```
 
-主要路由：
+Manifest 记录来源实例、attempt、generation、fencing token、每个数据对象的 key、大小、SHA-256、精确版本 ID 和保留截止时间。Commit 引用 Manifest。独立 State Bucket 的 key 由 region/date 分区标识生成。Archive 和 State Bucket 必须分开。
 
-| 方法与路径 | 用途 |
-|---|---|
-| `POST /v1/snapshots` | 创建指定日期分区快照 |
-| `GET /v1/snapshots` | 列举快照 ID |
-| `DELETE /v1/snapshots?snapshot_id=...` | 删除精确快照 |
-| `GET /v1/snapshot-files?snapshot_id=...` | 列举常规文件及大小 |
-| `GET /v1/snapshot-file?snapshot_id=...&path=...` | 读取文件，支持 HTTP Range |
+常见状态路径：
 
-服务端拒绝路径穿越和符号链接；客户端对 Range 响应的偏移、长度和文件总长进行检查。传输快照数据使用有界读取，避免把大文件完整加载进内存。若 Snapshot source 与 Controller 共享本地文件系统，可走本地读取；远程 Sidecar 模式实现 `SnapshotFileSource`，通过范围请求流式读取。
+```text
+LOCKED -> SNAPSHOTTED -> UPLOADING -> VERIFIED -> UPLOADED
+       -> COMMIT_DECIDED -> COMMITTED
+```
 
-## 7. Ledger 账本与信任边界
+失败会保留可恢复的状态与快照；未提交的 attempt 不会成为恢复来源。对 `COMMIT_DECIDED` 的恢复优先于新快照创建。
 
-Ledger 为每个日期保存 receipts 与 target seals，底层使用单独的可变 S3 Bucket 和 ETag CAS。写接口使用 writer token，读 proof 使用独立 reader token；两者至少 32 字节且必须不同。HTTP 服务的 TLS 由受信任 ingress 提供。
+## 6. 选主与调度配置
 
-| 方法与路径 | 身份 | 功能 |
-|---|---|---|
-| `POST /v1/receipts` | writer | 写入 batch ID、闭区间序号、payload SHA-256 和各 target 投递布尔值 |
-| `POST /v1/partitions/{date}/targets/{target}/seal` | writer | 声明目标应覆盖的首尾序号；`sealed_by` 由服务端配置的 writer ID 赋值 |
-| `GET /v1/partitions/{date}/sources/{source}/proof` | reader | 检查有 seal，序号覆盖连续，且覆盖内的该 target 投递均为成功 |
+所有 Archive 副本配置相同的调度、VictoriaLogs、S3 和 Lease 参数，并通过 Downward API 提供自己的 `POD_NAME`、`POD_NAMESPACE`。每个副本的 `LOGVAULT_SOURCE_INSTANCE` 应是稳定的逻辑来源标识，而非会随重启变化的 Pod 名称。Archive 需要访问本地快照 PVC、VictoriaLogs 管理 API、S3 两个 Bucket，以及 namespaced Lease 的 get/create/update 权限。
 
-相同 batch ID 的相同 receipt 可幂等重试；同 ID 不同内容、重叠序号区间、无效摘要或 seal 边界倒退会被拒绝。晚到 receipt 会由 Ledger 标记为相关 target 的 late data，并在 proof 中返回引用，以便归档替换流程识别。
+关键设置：
 
-账本不存储原始日志，也不会主动连接 Vector。HTTP 身份认证只确认请求持有某个 token；它不能证明 writer 真的观察了 sink ACK、receipt 摘要对应真实事件或 source 序号没有跳过。如果“归档前必须证明采集完整”是产品要求，就需要在能观察这些事实的可信边界生成 receipt，并调用 Ledger API；它可以是 Vector 扩展，也可以是协同适配器，不要求 Vector 核心直接请求 LogVault。现有 `internal/ledgerhttp.Writer` 只是 HTTP 客户端，不会观察 source/sink 状态或生成 receipt。若需求只包含“归档对象与快照文件校验”，则不需要 Vector→Ledger receipt 链路，但当前 Archive 服务仍强制查询 proof，需要先调整该依赖和产品保证。
+```text
+LOGVAULT_ARCHIVE_LEADER_ELECTION=true
+LOGVAULT_SNAPSHOT_ROOT=<VictoriaLogs 快照目录>
+LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
+LOGVAULT_ARCHIVE_START_DATE=<YYYYMMDD>
+LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00
+LOGVAULT_VICTORIALOGS_TIMEZONE=UTC
+LOGVAULT_ARCHIVE_REGION=<归档逻辑区域>
+LOGVAULT_SOURCE_INSTANCE=<稳定的 VictoriaLogs 来源 ID>
+LOGVAULT_ARCHIVE_BUCKET=<启用 Object Lock 的 Bucket>
+LOGVAULT_STATE_BUCKET=<独立可变状态 Bucket>
+LOGVAULT_RETENTION_DAYS=366
+AWS_REGION=<S3 区域>
+LOGVAULT_S3_KMS_KEY_ID=<KMS key ARN>
+```
 
-## 8. 失败、重试与恢复语义
+S3 凭证使用 AWS SDK for Go v2 默认 provider chain，支持 EKS IRSA/Pod Identity、ECS/EC2 role、shared profile/SSO 和环境凭证。生产推荐工作负载身份，不要分配长期 AK/SK。Pod 身份通常对同 Pod 容器共享，因此需要评估 VictoriaLogs 主容器是否也可访问该身份。
 
-| 失败点 | 当前处理 |
-|---|---|
-| 获取 Lease 前取消 | 返回；不开始归档 |
-| Lease 续约失败 | Lease context 取消，后续持久化应失败；下一持有者读取状态 |
-| 快照或文件读取失败 | 记录失败，保留快照供重试，不发布提交 |
-| MPU 上传过程中退出 | 状态保留 Upload ID/part checkpoint；重启与 S3 ListParts 对账 |
-| Manifest 上传后、commit 决定前退出 | 还未发布权威 generation，可按状态安全重试 |
-| `COMMIT_DECIDED` 后退出 | 下一执行者修复同一个 commit marker 和 generation |
-| 快照删除失败 | 归档仍可已提交；记录清理失败并允许后续重试 |
-| proof 不存在或不完整 | fail closed；不把归档标成 verified |
-| 替换缺少 late data proof | 进入 `NEEDS_RECONCILIATION`，不覆盖已有权威归档 |
-| 调度尝试耗尽 | 写标准错误；可选发送有限字段 webhook；下次日扫再次重试 |
+Archive metrics 通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 开启，仅限调度模式；无内置认证，应限制网络可达范围。调度失败可配置 `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` 和可选 Bearer token。
 
-Lease 的健康切换和 `archive_generation` 的提交决策不是一个事务；生产环境应进行 Lease 过期、进程中断、S3 条件写冲突、MPU 中断及待提交恢复故障注入。
-
-## 9. 本地开发与验证
-
-在仓库根目录运行：
+## 7. 开发与验证
 
 ```sh
 rtk go run ./cmd/logvault --help
 rtk go run ./cmd/logvault archive --help
-rtk go run ./cmd/logvault sidecar --help
-rtk go run ./cmd/logvault ledger --help
 rtk go run ./cmd/logvault restore --help
-
 rtk go test ./...
 rtk go vet ./...
 ```
 
-本地 MinIO Bucket 初始化、S3/归档/Ledger 集成测试、Docker 镜像和 VictoriaLogs 到恢复查询演练详见[本地开发说明](local-development.md)。Tagged integration 测试需要相应环境变量和 MinIO；VictoriaLogs 恢复演练还需要 Docker。普通单元测试通过不能替代这些外部边界验证。
+MinIO、镜像构建和 VictoriaLogs 真实快照恢复演练见[本地开发说明](local-development.md)。普通单元测试通过不代表真实 AWS/EKS、目标 VictoriaLogs 版本或生产 PVC 权限已验收。
 
-### 常见开发任务
-
-| 变更 | 从哪里开始 | 应验证什么 |
+| 修改范围 | 主要位置 | 验证重点 |
 |---|---|---|
-| 增加 CLI 命令 | `cmd/logvault/main.go` 与新的 `internal/command/<role>` | CLI help/dispatch、命令包单测、统一二进制构建 |
-| 改归档状态或提交规则 | `internal/archive/model.go`、`service.go` | 状态机单测、CAS 冲突、故障窗口和提交恢复测试 |
-| 改对象格式/上传 | `internal/s3store`、`internal/archive/s3_adapters.go` | checksum、精确版本、retention、MPU resume 的 MinIO integration tests |
-| 改 Lease | `internal/kubelease` | fake Kubernetes client 下创建、过期接管、续约失败取消；生产集群行为仍需验收 |
-| 改快照 API | `internal/snapshotapi`、`internal/vlogs` | 认证、路径穿越/符号链接、Range、TLS/redirect、目标 VictoriaLogs 版本 drill |
-| 改 Ledger proof | `internal/ledger`、`internal/ledgerhttp` | 缺口、重叠、ACK=false、seal、CAS 并发及 writer/verifier HTTP integration |
-| 改恢复逻辑 | `internal/archive/restore.go`、`internal/command/restore` | 精确版本、损坏对象、路径安全、目标目录已存在，以及完整恢复查询 drill |
-| 改部署配置 | `deploy/` | YAML/TOML 语法、容器参数、权限和目标集群 dry-run/验收 |
+| 状态机或提交规则 | `internal/archive/model.go`、`service.go` | 并发 CAS、崩溃窗口、pending commit 修复、重试幂等 |
+| S3 对象与上传 | `internal/s3store`、`internal/archive/s3_adapters.go` | 精确版本、哈希、Object Lock、multipart 中断恢复 |
+| 快照适配 | `internal/vlogs` | API 认证、快照文件路径与 PVC 权限、目标 VictoriaLogs 版本演练 |
+| Kubernetes Lease | `internal/kubelease`、`internal/command/archive/leader.go` | 创建、续约、失效取消、健康检查和接管 |
+| 调度与指标 | `internal/archive/scheduler.go`、`metrics.go` | UTC N-1、时区跨日告警、启动补扫、退避和指标 |
+| 恢复 | `internal/archive/restore.go`、`internal/command/restore` | 损坏对象、精确版本、路径安全、目标目录存在和恢复查询 |
+| 部署 | `deploy/`、Dockerfile | 镜像参数、权限、PVC 挂载、身份与集群 dry-run |
 
-实现新行为时优先扩展 `internal` 中的接口与纯业务逻辑，再由 `internal/command` 装配配置和依赖。修改状态模型或 Manifest 时要考虑已持久化旧版本的兼容性；变更 S3 key、状态 schema 或 Ledger proof contract 时，应先定义迁移与向后兼容策略。
-
-### 新的端到端行为建议
-
-1. 明确输入身份、稳定序号、重试、ACK 与故障重放语义。
-2. 为成功、重复、乱序、缺口、进程中断及并发冲突写单元测试。
-3. 在对应 port/adapter 边界添加 MinIO、HTTP 或 fake Kubernetes 集成测试。
-4. 修改 CLI 时同时更新帮助、环境变量说明和部署示例。
-5. 使用 `rtk go test ./...`、`rtk go vet ./...`；按改动边界运行 tagged integration 或真实 VictoriaLogs 恢复演练。
-6. 报告验证范围：区分代码单测、本地 MinIO、容器构建、Vector 行为验证和生产集群验收。
-
-## 10. 安全和生产验收边界
-
-- 归档对象 Bucket 与可变 state Bucket 必须分离；归档桶启用版本控制和 Compliance Object Lock，普通运行身份不应有删除或绕过留存权限。
-- Sidecar API 只允许可信 Controller 访问，远程流量使用 TLS，Bearer token 放入 Secret。快照卷只挂载给对应 VictoriaLogs Pod 与 Sidecar。
-- Ledger reader/writer token 分离；writer token 仅交给可信采集器，Reader token 仅交给查询 proof 的归档侧。
-- 生产使用云工作负载身份和最小 RBAC；不要将长期静态凭据烘焙进镜像或配置库。
-- Sidecar API、Ledger API、归档 metrics 与 webhook ingress 应通过 NetworkPolicy/TLS/授权限制访问。当前 archive metrics endpoint 无认证，指标只保存在进程内。
-- 通过本地 MinIO 和固定 VictoriaLogs 镜像的演练，不等于生产 Region、真实 S3/KMS/IAM、目标 Vector 版本、生产网络或长周期保留清理验收。
-- 上线前仍需验证可信 Vector ACK/重放适配器、双 Sink 故障行为、目标集群部署、S3/IAM/KMS/Object Lock 策略、跨副本限速策略、超过在线保留期的恢复及数值化 RPO/RTO。
-
-## 11. 相关资料
-
-- [主设计文档](../README.md)：需求、目标架构、威胁边界和上线验收清单。
-- [本地开发说明](local-development.md)：MinIO、集成测试、镜像、Ledger API 和恢复演练操作步骤。
-- [Archive Controller 样例](../deploy/archive-controller.yaml)：双副本 Controller 的示范参数，不是完整生产清单。
-- [Lease RBAC 样例](../deploy/archive-worker-rbac.yaml)：按分区获取 Lease 所需的示例权限。
-- [Vector file source 样例](../deploy/vector-file-source.toml)：Vector 0.39.0 file source、checkpoint、acknowledgement 和双 sink 配置示例。
+真实环境验证边界需单独记录：MinIO 集成测试验证本地 S3 兼容行为，不等同 AWS Object Lock/IAM；本地 VictoriaLogs drill 不等同生产集群故障切换或恢复验收。

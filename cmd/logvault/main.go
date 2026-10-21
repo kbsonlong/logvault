@@ -11,9 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	archivecmd "logvault/internal/command/archive"
-	ledgercmd "logvault/internal/command/ledger"
 	restorecmd "logvault/internal/command/restore"
-	sidecarcmd "logvault/internal/command/sidecar"
 )
 
 func main() {
@@ -29,7 +27,7 @@ func main() {
 func newRootCommand(ctx context.Context, getenv func(string) string, lookupEnv func(string) (string, bool)) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "logvault",
-		Short:         "LogVault archive, snapshot, ledger, and restore tools",
+		Short:         "LogVault archive and restore tools",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -39,18 +37,6 @@ func newRootCommand(ctx context.Context, getenv func(string) string, lookupEnv f
 				return cmd.Help()
 			}
 			return archivecmd.Run(ctx, args, getenv)
-		}),
-		newRawCommand("sidecar", "serve the VictoriaLogs snapshot API", "Starts the authenticated snapshot API. Configure the snapshot root, VictoriaLogs endpoint, bearer token, listen address, and optional TLS files with LOGVAULT_* environment variables.", func(cmd *cobra.Command, args []string) error {
-			if hasHelpArg(args) {
-				return cmd.Help()
-			}
-			return sidecarcmd.Run(ctx, args, getenv)
-		}),
-		newRawCommand("ledger [flags]", "serve the completeness ledger HTTP API", "Flags: --listen, --s3-region, --state-bucket, --s3-endpoint, --s3-access-key, --s3-secret-key, --s3-session-token, --state-prefix, --reader-token, --writer-token, --writer-id, --s3-force-path-style. Tokens and S3 settings can also be supplied through their LOGVAULT_* or AWS_* environment variables. HTTP API: GET /v1/partitions/{date}/sources/{source}/proof; POST /v1/receipts; POST /v1/partitions/{date}/targets/{target}/seal.", func(cmd *cobra.Command, args []string) error {
-			if hasHelpArg(args) {
-				return cmd.Help()
-			}
-			return ledgercmd.Run(ctx, args, getenv)
 		}),
 		newRawCommand("restore --partition <region>/YYYYMMDD --destination <new-directory>", "verify and download a committed archive", "Downloads only the authoritative committed generation, verifies object versions and checksums, and writes files to a new isolated directory. S3 settings are supplied through LOGVAULT_* or AWS_* environment variables.", func(cmd *cobra.Command, args []string) error {
 			if hasHelpArg(args) {

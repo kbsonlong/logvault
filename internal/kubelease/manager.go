@@ -112,6 +112,25 @@ func (m *Manager) Acquire(ctx context.Context, partitionID string) (archive.Arch
 	return lease, nil
 }
 
+// Holder returns the current, non-expired holder identity for a logical lease.
+// An absent or expired lease has no holder.
+func (m *Manager) Holder(ctx context.Context, partitionID string) (string, error) {
+	if strings.TrimSpace(partitionID) == "" {
+		return "", errors.New("partition ID is required")
+	}
+	object, err := m.client.CoordinationV1().Leases(m.cfg.Namespace).Get(ctx, LeaseName(partitionID), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get Lease holder: %w", err)
+	}
+	if isExpired(object, m.cfg.Now().UTC()) {
+		return "", nil
+	}
+	return holderOf(object), nil
+}
+
 func (m *Manager) acquire(ctx context.Context, name, partitionID, holder string) (*Lease, error) {
 	client := m.client.CoordinationV1().Leases(m.cfg.Namespace)
 	for {
