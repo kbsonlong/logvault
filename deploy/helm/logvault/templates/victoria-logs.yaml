@@ -132,21 +132,13 @@ spec:
                   fieldPath: metadata.namespace
             - name: LOGVAULT_ARCHIVE_REGION
               value: {{ .Values.archive.region | quote }}
-            - name: LOGVAULT_ARCHIVE_REGION_SUFFIX
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
             - name: LOGVAULT_ARCHIVE_LEADER_LEASE_ID
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
+              value: {{ printf "%s-archive-leader" (include "logvault.fullname" .) | quote }}
             - name: LOGVAULT_SOURCE_INSTANCE
               {{- if .Values.archive.sourceInstance }}
               value: {{ .Values.archive.sourceInstance | quote }}
               {{- else }}
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
+              value: {{ printf "%s-victoria-logs" (include "logvault.fullname" .) | quote }}
               {{- end }}
             - name: LOGVAULT_S3_ACCESS_KEY
               valueFrom:

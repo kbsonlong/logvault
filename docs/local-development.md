@@ -79,11 +79,11 @@ POD_NAMESPACE=default POD_NAME=local-archive \
 rtk go run ./cmd/logvault archive --schedule
 ```
 
-本地示例不打开 leader 选举；多副本部署时设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true`。同一存储的候选 Archive 必须共享 `LOGVAULT_ARCHIVE_LEADER_LEASE_ID`；彼此独立的存储则必须使用不同 ID 和不同 `LOGVAULT_ARCHIVE_REGION`，避免互相阻止调度或覆盖同一分区状态。指标服务通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 开启，只接受调度模式。该 endpoint 无认证，应限制到可信监控网络。可选的失败通知配置为 `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` 和 `LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN`。
+本地示例不打开 leader 选举；多副本部署时设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true`。所有竞争同一逻辑 VictoriaLogs 数据的 Archive 候选者必须共享 `LOGVAULT_ARCHIVE_LEADER_LEASE_ID`、`LOGVAULT_ARCHIVE_REGION` 和稳定的 `LOGVAULT_SOURCE_INSTANCE`，确保同一时间只有一个副本归档，并允许其他健康副本接管。彼此独立且需要分别归档的数据源才使用不同 ID 和 region。指标服务通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 开启，只接受调度模式。该 endpoint 无认证，应限制到可信监控网络。可选的失败通知配置为 `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` 和 `LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN`。
 
 ## 5. Kubernetes Archive 容器
 
-把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。候选副本若共享同一份存储，必须使用相同 schedule、来源 region 和 leader Lease ID，由一个健康 leader 创建快照并上传。彼此独立的 VictoriaLogs 实例则需要各自唯一的 region 与 `LOGVAULT_ARCHIVE_LEADER_LEASE_ID`，这样每份存储都会独立调度和归档。Chart 中 region 和 leader Lease ID 会自动追加 StatefulSet Pod 名称；`LOGVAULT_SOURCE_INSTANCE` 默认也取 Pod 名。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
+把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。多个候选 Archive 共享 schedule、region、source ID 和 leader Lease ID；健康副本竞争选主，由胜者从自己的本地存储创建快照并上传。Kind chart 中三个 Vector sink 将日志分别写入三个单机 VictoriaLogs；Archive 使用稳定的共享身份，因此正常情况下只提交一份逻辑归档。Vector sink 之间不是事务性复制，leader 切换时可能从另一个本地副本继续；需监控各 sink 的失败和积压。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
 
 Archive 需挂载 VictoriaLogs 实际快照目录，并配置以下主要值：
 

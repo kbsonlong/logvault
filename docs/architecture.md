@@ -10,7 +10,7 @@
 - `logvault archive --schedule`：在 VictoriaLogs storage Pod 的独立 Archive 容器中运行调度器。
 - `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`：下载并验证已提交归档。
 
-每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。多个 Archive 容器检查本地 VictoriaLogs 健康状态，然后竞争 Kubernetes Lease；只有本地 VictoriaLogs 健康且持有 Lease 的进程执行调度和归档。共享同一份存储的候选副本使用相同的 leader Lease ID；独立存储必须使用不同的 region 和 leader Lease ID，分别调度、分别归档。仓库 Helm chart 默认部署 3 个独立单机实例，每个实例有自己的 PVC；Vector 配置三个独立 sink，每个 sink 只连接一个实例，因此每条日志都会写入三个实例。VictoriaLogs 本身不复制数据，也不提供聚合查询。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
+每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。多个 Archive 容器检查本地 VictoriaLogs 健康状态，然后竞争同一个 Kubernetes leader Lease；只有本地 VictoriaLogs 健康且持有 Lease 的进程执行调度和归档。仓库 Helm chart 默认部署 3 个 VictoriaLogs 单机实例，每个实例有自己的 PVC；Vector 配置三个独立 sink，每条日志都会分别写入三个实例。VictoriaLogs 本身不复制数据，也不提供聚合查询。三个 Archive 容器共享一个 leader Lease、region 和稳定的逻辑 source ID，由胜出的容器从它所在 Pod 的本地 API/PVC 归档一份数据；选主切换后新 leader 继续使用相同归档身份。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
 
 采集完整性属于 Vector 到 VictoriaLogs 的链路。LogVault 不读取 Vector checkpoint，也不接收 Vector receipt。其保证从 VictoriaLogs 创建出的快照开始：逐文件计算 SHA-256，将对象写入 S3，按精确对象版本复读并校验，最后提交 Manifest 和 Commit。`verified` 只表示归档快照字节经过校验，不代表上游日志采集无丢失。
 
@@ -34,7 +34,7 @@ flowchart LR
   R -->|按版本下载并校验| S3
 ```
 
-数据留在各自 VictoriaLogs Pod 的 PVC 上，归档进程直接读本地快照；只有归档对象和状态写入 S3。三个独立实例的数据不会经由 Service 聚合；Vector 对同一 source 配置三个 sink，将每条日志分别扇出到三个实例，查询时仍需指定具体实例。生产部署应将 Archive 容器放在拥有目标 VictoriaLogs 数据的 Pod 内，并给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
+Vector 对同一 source 配置三个 sink，将每条日志分别扇出到三个 VictoriaLogs 实例；实例仍各自保存数据，查询时需指定具体实例。三个 Archive 候选者竞争一个 leader Lease，leader 直接读取自己所在 Pod 的快照 PVC，并向共享 region 提交一份归档；因此这依赖 Vector 将数据写入所有实例，且不提供三份存储之间的原子一致性或落后副本修复。只有归档对象和状态写入 S3。生产部署应给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
 
 ## 3. 组件职责
 
@@ -87,7 +87,7 @@ sequenceDiagram
 核心不变量：
 
 1. 健康检查通过后才参与选主；获胜后再次检查。VictoriaLogs 不健康、Lease 失效或进程收到 SIGTERM 时，取消调度与当前任务。
-2. Leader Lease 负责选择运行调度的副本；每个独立存储使用自己的 leader Lease ID 和 region。分区 Lease 负责同一 region/date 分区互斥；State Bucket 的 ETag CAS 负责持久化并发保护。三者不能互相替代。
+2. Leader Lease 负责从多个 Archive 容器中选择一个调度副本；候选者必须共享 leader Lease ID、region 和逻辑 source ID。分区 Lease 负责同一 region/date 分区互斥；State Bucket 的 ETag CAS 负责持久化并发保护。三者不能互相替代。
 3. 归档对象不可变。状态 Bucket 必须支持条件写且不能启用阻止覆盖的默认 Object Lock；归档 Bucket 启用版本控制和 Object Lock。
 4. multipart 上传进度写入状态对象。进程重启后通过 S3 `ListParts` 对账；上传中断不能被当作已提交归档。
 5. `COMMIT_DECIDED` 是持久化决定。恢复者必须完成同一 Manifest、Commit 与 generation，不能在恢复时切换 attempt。
@@ -125,13 +125,13 @@ LOCKED -> SNAPSHOTTED -> UPLOADING -> VERIFIED -> UPLOADED
 
 ```text
 LOGVAULT_ARCHIVE_LEADER_ELECTION=true
-LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<同一存储候选副本共享的 Lease ID>
+LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<所有候选 Archive 副本共享的 Lease ID>
 LOGVAULT_SNAPSHOT_ROOT=<VictoriaLogs 快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
 LOGVAULT_ARCHIVE_START_DATE=<YYYYMMDD>
 LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00
 LOGVAULT_VICTORIALOGS_TIMEZONE=UTC
-LOGVAULT_ARCHIVE_REGION=<独立存储唯一的归档逻辑区域>
+LOGVAULT_ARCHIVE_REGION=<候选 Archive 副本共享的归档逻辑区域>
 LOGVAULT_SOURCE_INSTANCE=<稳定的 VictoriaLogs 来源 ID>
 LOGVAULT_ARCHIVE_BUCKET=<启用 Object Lock 的 Bucket>
 LOGVAULT_STATE_BUCKET=<独立可变状态 Bucket>

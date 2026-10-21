@@ -1,13 +1,15 @@
 # LogVault local Helm deployment
 
-This chart deploys three independent VictoriaLogs single-node stores, the
-LogVault `archive` command beside each store, and a single-node MinIO instance
-for local kind development. Each VictoriaLogs Pod has its own PVC and its own
-archive region and leader Lease. The headless Service gives each Pod a stable
-DNS name; the Vector example has three independent sinks, one per Pod, so each
-event is written to all three stores. These are three independent stores: data
-is not replicated by VictoriaLogs, and a query to one Pod only sees that Pod's
-data. At `02:00 UTC`, each archive sidecar schedules catch-up through
+This chart deploys three VictoriaLogs single-node stores, the LogVault
+`archive` command beside each store, and a single-node MinIO instance for local
+kind development. Each VictoriaLogs Pod has its own PVC. The headless Service
+gives each Pod a stable DNS name; the Vector example has three independent
+sinks, one per Pod, so it copies each event to all three stores. VictoriaLogs
+does not replicate those stores: a query to one Pod only sees that Pod's data.
+The three Archive containers share one leader Lease and one archive region, so
+only the healthy leader archives its local copy. If leadership changes, the
+new leader uses its own local VictoriaLogs API and PVC. At `02:00 UTC`, the
+leader schedules catch-up through
 `N-1`; data written later into that store is picked up by the next run. The
 VictoriaLogs timezone and archive partition timezone must match.
 
@@ -74,9 +76,9 @@ curl -fsS -X POST 'http://127.0.0.1:9428/insert/jsonline' \
 ```
 
 Use a timestamp on the date selected by `START_DATE` rather than copying the
-example timestamp when running on another day. Repeat the drill against
-`logvault-victoria-logs-1` and `logvault-victoria-logs-2` to verify each
-independent archive stream.
+example timestamp when running on another day. Vector should fan out collected
+events to all three stores, while only the elected Archive sidecar creates the
+daily archive for the shared logical region.
 
 Enable the archive sidecar and UTC 02:00 schedule:
 
@@ -116,7 +118,7 @@ Important values:
 
 | Value | Meaning |
 | --- | --- |
-| `victoriaLogs.replicas` | Number of independent single-node stores; each has its own PVC and archive region |
+| `victoriaLogs.replicas` | Number of single-node stores; each has its own PVC, while Archive replicas share one leader Lease and archive region |
 | `archive.startDate` | Required oldest UTC partition to include in catch-up |
 | `archive.scheduleUTC` | Daily schedule in UTC; defaults to `02:00` |
 | `archive.timezone` / `victoriaLogs.timezone` | Must be identical; defaults to `UTC` |
