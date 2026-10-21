@@ -440,6 +440,8 @@ S3 不提供跨多个对象的事务。因此 LogVault 必须依赖明确的提�
 
 Sidecar 仅负责调用 VictoriaLogs 快照管理接口、读取本地快照并通过带 Bearer Token 的 API 提供文件清单和 Range 数据；它不访问 S3、状态存储、账本或 Kubernetes Lease。Controller 通过该 API 读取文件并承担校验和 S3 上传，同时管理状态、账本 proof 与 Lease。Sidecar 的 API 应只允许 Controller 网络访问，远端传输必须使用 TLS，token 应通过 Secret 投递。由于 VictoriaLogs 与 Sidecar 同 Pod 并共享 ServiceAccount，当前实现分离了 Sidecar 与 Controller 的权限，未实现 VictoriaLogs 主容器与 Sidecar 之间的凭证隔离。
 
+`deploy/archive-controller.yaml` 提供双副本、双 Sidecar API 的 Controller Deployment 示例。它不挂载 VictoriaLogs PVC，使用 Downward API 为每个 Pod 设置唯一 Lease holder，并将 Sidecar 与账本 token 从 Secret 注入。应用前必须替换镜像、Region、Bucket、KMS 和服务 DNS，并在集群侧配置云工作负载身份、TLS 信任和限制到 Controller 的网络策略；该示例尚未在真实 Kubernetes 集群验收。
+
 ## 12. 恢复流程
 
 1. 根据状态存储中的 `committed_generation` 查找该 generation 的 attempt 与 `commit.json`，选择分区的精确归档版本。
