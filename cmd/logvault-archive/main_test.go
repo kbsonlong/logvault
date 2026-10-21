@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func testEnv() map[string]string {
@@ -94,5 +95,66 @@ func TestParseConfigOptionalValues(t *testing.T) {
 	}
 	if cfg.vlogsAuthKey != "vl-auth" || cfg.s3Endpoint != "https://s3.example" || cfg.uploadRate != 1048576 || cfg.sessionToken != "session" {
 		t.Fatalf("optional values were not parsed: %+v", cfg)
+	}
+}
+
+func TestParseConfigScheduleMode(t *testing.T) {
+	env := testEnv()
+	env["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+	cfg, err := parseWithEnv(env, "--schedule")
+	if err != nil {
+		t.Fatalf("parse schedule config: %v", err)
+	}
+	if !cfg.schedule || cfg.startDate != "20261001" || cfg.scheduleRunAt != 2*time.Hour {
+		t.Fatalf("unexpected schedule config: %+v", cfg)
+	}
+	if cfg.retryAttempts != 3 || cfg.retryBase != time.Second || cfg.retryMax != time.Minute {
+		t.Fatalf("unexpected default retries: attempts=%d base=%s max=%s", cfg.retryAttempts, cfg.retryBase, cfg.retryMax)
+	}
+
+	env["LOGVAULT_ARCHIVE_SCHEDULE_UTC"] = "03:15"
+	env["LOGVAULT_ARCHIVE_RETRY_ATTEMPTS"] = "5"
+	env["LOGVAULT_ARCHIVE_RETRY_BASE"] = "2s"
+	env["LOGVAULT_ARCHIVE_RETRY_MAX"] = "30s"
+	cfg, err = parseWithEnv(env, "--schedule")
+	if err != nil || cfg.scheduleRunAt != 3*time.Hour+15*time.Minute || cfg.retryAttempts != 5 || cfg.retryBase != 2*time.Second || cfg.retryMax != 30*time.Second {
+		t.Fatalf("parse explicit UTC schedule: config=%+v error=%v", cfg, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		setup func(map[string]string) []string
+	}{
+		{"missing start date", func(values map[string]string) []string {
+			delete(values, "LOGVAULT_ARCHIVE_START_DATE")
+			return []string{"--schedule"}
+		}},
+		{"invalid start date", func(values map[string]string) []string {
+			values["LOGVAULT_ARCHIVE_START_DATE"] = "20260230"
+			return []string{"--schedule"}
+		}},
+		{"invalid UTC time", func(values map[string]string) []string {
+			values["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+			values["LOGVAULT_ARCHIVE_SCHEDULE_UTC"] = "2am"
+			return []string{"--schedule"}
+		}},
+		{"retry max below base", func(values map[string]string) []string {
+			values["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+			values["LOGVAULT_ARCHIVE_RETRY_BASE"] = "2m"
+			values["LOGVAULT_ARCHIVE_RETRY_MAX"] = "1m"
+			return []string{"--schedule"}
+		}},
+		{"both modes", func(values map[string]string) []string {
+			values["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+			return []string{"--schedule", "--partition", "20261001"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := testEnv()
+			args := tc.setup(values)
+			if _, err := parseWithEnv(values, args...); err == nil {
+				t.Fatal("parseConfig succeeded; expected an error")
+			}
+		})
 	}
 }

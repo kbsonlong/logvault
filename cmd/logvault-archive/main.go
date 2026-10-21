@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"logvault/internal/archive"
@@ -21,6 +23,12 @@ import (
 
 type config struct {
 	partitionDate string
+	schedule      bool
+	startDate     string
+	scheduleRunAt time.Duration
+	retryAttempts int
+	retryBase     time.Duration
+	retryMax      time.Duration
 	region        string
 	source        string
 	snapshotRoot  string
@@ -43,7 +51,9 @@ type config struct {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Getenv); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runWithContext(ctx, os.Args[1:], os.Getenv); err != nil {
 		// Errors from network clients may contain request details. Keep process
 		// output stable and never print configuration values or raw errors.
 		fmt.Fprintln(os.Stderr, "logvault-archive: configuration or archive operation failed")
@@ -52,11 +62,14 @@ func main() {
 }
 
 func run(args []string, getenv func(string) string) error {
+	return runWithContext(context.Background(), args, getenv)
+}
+
+func runWithContext(ctx context.Context, args []string, getenv func(string) string) error {
 	cfg, err := parseConfig(args, getenv)
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
 	archiveStore, err := s3store.New(ctx, s3store.Config{
 		Bucket: cfg.archiveBucket, Region: cfg.s3Region, Endpoint: cfg.s3Endpoint,
 		AccessKeyID: cfg.accessKey, SecretAccessKey: cfg.secretKey,
@@ -101,6 +114,16 @@ func run(args []string, getenv func(string) string) error {
 		States: archive.S3StateStore{Store: stateStore}, Leases: leases,
 		Completeness: completeness,
 	}
+	if cfg.schedule {
+		scheduler := archive.Scheduler{
+			Archiver: &service, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
+			RetryAttempts: cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
+			OnFailure: func(partitionDate string, _ int) {
+				fmt.Fprintf(os.Stderr, "logvault-archive: scheduled partition %s exhausted retries\n", partitionDate)
+			},
+		}
+		return scheduler.Run(ctx)
+	}
 	if _, err := service.Archive(ctx, cfg.partitionDate); err != nil {
 		return errors.New("archive operation failed")
 	}
@@ -114,11 +137,12 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	flags := flag.NewFlagSet("logvault-archive", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	partition := flags.String("partition", "", "partition date in YYYYMMDD format")
+	schedule := flags.Bool("schedule", false, "run a daily UTC catch-up scheduler")
 	if err := flags.Parse(args); err != nil {
 		return config{}, errors.New("invalid command line")
 	}
-	if flags.NArg() != 0 || !validPartition(*partition) {
-		return config{}, errors.New("--partition must be provided as a valid YYYYMMDD date")
+	if flags.NArg() != 0 || (*schedule && *partition != "") || (!*schedule && !validPartition(*partition)) {
+		return config{}, errors.New("provide either --partition YYYYMMDD or --schedule")
 	}
 	get := func(key string) (string, error) {
 		value := strings.TrimSpace(getenv(key))
@@ -129,6 +153,46 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	var cfg config
 	var err error
+	cfg.retryAttempts, cfg.retryBase, cfg.retryMax = 3, time.Second, time.Minute
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_RETRY_ATTEMPTS")); raw != "" {
+		cfg.retryAttempts, err = strconv.Atoi(raw)
+		if err != nil || cfg.retryAttempts < 1 {
+			return config{}, errors.New("LOGVAULT_ARCHIVE_RETRY_ATTEMPTS must be a positive integer")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_RETRY_BASE")); raw != "" {
+		cfg.retryBase, err = time.ParseDuration(raw)
+		if err != nil || cfg.retryBase <= 0 {
+			return config{}, errors.New("LOGVAULT_ARCHIVE_RETRY_BASE must be a positive duration")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_RETRY_MAX")); raw != "" {
+		cfg.retryMax, err = time.ParseDuration(raw)
+		if err != nil || cfg.retryMax <= 0 {
+			return config{}, errors.New("LOGVAULT_ARCHIVE_RETRY_MAX must be a positive duration")
+		}
+	}
+	if cfg.retryMax < cfg.retryBase {
+		return config{}, errors.New("LOGVAULT_ARCHIVE_RETRY_MAX must be at least LOGVAULT_ARCHIVE_RETRY_BASE")
+	}
+	cfg.schedule = *schedule
+	if cfg.schedule {
+		if cfg.startDate, err = get("LOGVAULT_ARCHIVE_START_DATE"); err != nil {
+			return config{}, err
+		}
+		if !validPartition(cfg.startDate) {
+			return config{}, errors.New("LOGVAULT_ARCHIVE_START_DATE must be a valid UTC YYYYMMDD date")
+		}
+		scheduleAt := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_SCHEDULE_UTC"))
+		if scheduleAt == "" {
+			scheduleAt = "02:00"
+		}
+		parsedScheduleAt, parseErr := time.Parse("15:04", scheduleAt)
+		if parseErr != nil {
+			return config{}, errors.New("LOGVAULT_ARCHIVE_SCHEDULE_UTC must use HH:MM UTC")
+		}
+		cfg.scheduleRunAt = time.Duration(parsedScheduleAt.Hour())*time.Hour + time.Duration(parsedScheduleAt.Minute())*time.Minute
+	}
 	if cfg.region, err = get("LOGVAULT_ARCHIVE_REGION"); err != nil {
 		return config{}, err
 	}
