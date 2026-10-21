@@ -107,6 +107,11 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	client := s3.NewFromConfig(awsCfg, func(options *s3.Options) {
 		options.UsePathStyle = cfg.ForcePathStyle
+		// S3 composite multipart checksums cannot be validated as a plain
+		// whole-object checksum by the SDK. LogVault verifies each uploaded
+		// part and the complete source SHA-256 itself; suppress only the SDK's
+		// repetitive "Skipped validation of multipart checksum" log message.
+		options.DisableLogOutputChecksumValidationSkipped = true
 	})
 	return newWithAPI(client, cfg), nil
 }
