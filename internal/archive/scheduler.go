@@ -30,6 +30,7 @@ type Scheduler struct {
 	Clock         func() time.Time
 	Sleep         func(context.Context, time.Duration) error
 	OnFailure     func(partitionDate string, attempt int)
+	Metrics       *SchedulerMetrics
 }
 
 // Run performs a catch-up sweep immediately, then starts one sweep each day
@@ -81,9 +82,23 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 }
 
 func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) error {
+	if s.Metrics != nil {
+		s.Metrics.BeginPartition(partitionDate)
+		defer s.Metrics.EndPartition()
+	}
 	for attempt := 1; attempt <= s.RetryAttempts; attempt++ {
 		_, err := s.Archiver.Archive(ctx, partitionDate)
-		if err == nil || errors.Is(err, ErrAlreadyCommitted) || errors.Is(err, ErrPreferredSourceHealthy) {
+		result := schedulerAttemptFailure
+		succeeded := err == nil || errors.Is(err, ErrAlreadyCommitted) || errors.Is(err, ErrPreferredSourceHealthy)
+		if err == nil {
+			result = schedulerAttemptSuccess
+		} else if succeeded {
+			result = schedulerAttemptSkip
+		}
+		if s.Metrics != nil {
+			s.Metrics.RecordAttempt(result, s.now())
+		}
+		if succeeded {
 			return nil
 		}
 		if ctx.Err() != nil {

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
+	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"logvault/internal/archive"
 )
 
 func testEnv() map[string]string {
@@ -246,4 +250,83 @@ func TestParseConfigScheduleMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseConfigOptionalMetricsEndpoint(t *testing.T) {
+	env := testEnv()
+	env["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+	cfg, err := parseWithEnv(env, "--schedule")
+	if err != nil || cfg.metricsAddr != "" {
+		t.Fatalf("metrics should be disabled by default: config=%+v error=%v", cfg, err)
+	}
+
+	env["LOGVAULT_ARCHIVE_METRICS_ADDR"] = "127.0.0.1:9464"
+	cfg, err = parseWithEnv(env, "--schedule")
+	if err != nil || cfg.metricsAddr != "127.0.0.1:9464" {
+		t.Fatalf("parse metrics address: config=%+v error=%v", cfg, err)
+	}
+
+	for _, address := range []string{"9464", "127.0.0.1:0", "127.0.0.1:65536", "[::1]:bad"} {
+		env := testEnv()
+		env["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
+		env["LOGVAULT_ARCHIVE_METRICS_ADDR"] = address
+		if _, err := parseWithEnv(env, "--schedule"); err == nil {
+			t.Errorf("parseConfig accepted invalid metrics address %q", address)
+		}
+	}
+
+	env = testEnv()
+	env["LOGVAULT_ARCHIVE_METRICS_ADDR"] = "127.0.0.1:9464"
+	if _, err := parseWithEnv(env, "--partition=20261001"); err == nil || !strings.Contains(err.Error(), "requires --schedule") {
+		t.Fatalf("one-shot mode accepted scheduler metrics endpoint: %v", err)
+	}
+}
+
+func TestRunSchedulerFailsWhenMetricsAddressIsUnavailable(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	err = runScheduler(context.Background(), &archive.Scheduler{}, listener.Addr().String())
+	if err == nil || err.Error() != "start archive metrics listener" {
+		t.Fatalf("runScheduler error = %v, want generic listener startup error", err)
+	}
+}
+
+func TestRunSchedulerClosesMetricsListenerOnCancellation(t *testing.T) {
+	reservation, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reservation.Addr().String()
+	if err := reservation.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	scheduler := &archive.Scheduler{
+		Archiver:      metricsTestArchiver{},
+		StartDate:     "20990101",
+		RunAt:         2 * time.Hour,
+		RetryAttempts: 1,
+		RetryBase:     time.Second,
+		RetryMax:      time.Second,
+	}
+	if err := runScheduler(ctx, scheduler, address); err != nil {
+		t.Fatalf("runScheduler returned on cancellation: %v", err)
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("metrics listener remained open after scheduler shutdown: %v", err)
+	}
+	_ = listener.Close()
+}
+
+type metricsTestArchiver struct{}
+
+func (metricsTestArchiver) Archive(context.Context, string) (archive.State, error) {
+	return archive.State{Status: archive.StatusCommitted}, nil
 }

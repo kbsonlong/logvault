@@ -6,11 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -57,6 +59,7 @@ type config struct {
 	ledgerToken           string
 	alertWebhook          string
 	alertToken            string
+	metricsAddr           string
 }
 
 func main() {
@@ -162,9 +165,11 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		archiver = preferredArchiver{primary: &service, secondary: &secondaryService, primaryHealthy: probe.Healthy}
 	}
 	if cfg.schedule {
+		metrics := &archive.SchedulerMetrics{}
 		scheduler := archive.Scheduler{
 			Archiver: archiver, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
 			RetryAttempts: cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
+			Metrics: metrics,
 			OnFailure: func(partitionDate string, attempts int) {
 				fmt.Fprintf(os.Stderr, "logvault-archive: scheduled partition %s failed after %d attempt(s)\n", partitionDate, attempts)
 				if notifier != nil {
@@ -174,12 +179,66 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 				}
 			},
 		}
-		return scheduler.Run(ctx)
+		return runScheduler(ctx, &scheduler, cfg.metricsAddr)
 	}
 	if _, err := archiver.Archive(ctx, cfg.partitionDate); err != nil && !errors.Is(err, archive.ErrPreferredSourceHealthy) {
 		return errors.New("archive operation failed")
 	}
 	return nil
+}
+
+func runScheduler(ctx context.Context, scheduler *archive.Scheduler, metricsAddr string) error {
+	if metricsAddr == "" {
+		return scheduler.Run(ctx)
+	}
+	listener, err := net.Listen("tcp", metricsAddr)
+	if err != nil {
+		return errors.New("start archive metrics listener")
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", scheduler.Metrics)
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	serveReady := make(chan struct{})
+	serveDone := make(chan error, 1)
+	go func() {
+		err := server.Serve(&readyHTTPListener{Listener: listener, ready: serveReady})
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			cancel()
+		}
+		serveDone <- err
+	}()
+	select {
+	case <-serveReady:
+	case <-serveDone:
+		return errors.New("start archive metrics listener")
+	}
+
+	runErr := scheduler.Run(runCtx)
+	cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		_ = server.Close()
+		<-serveDone
+		return errors.New("stop archive metrics listener")
+	}
+	if serveErr := <-serveDone; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return errors.New("archive metrics listener failed")
+	}
+	return runErr
+}
+
+type readyHTTPListener struct {
+	net.Listener
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (l *readyHTTPListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.ready) })
+	return l.Listener.Accept()
 }
 
 func parseConfig(args []string, getenv func(string) string) (config, error) {
@@ -347,8 +406,29 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 			return config{}, errors.New("invalid alert webhook configuration")
 		}
 	}
+	cfg.metricsAddr = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_METRICS_ADDR"))
+	if cfg.metricsAddr != "" {
+		if !*schedule {
+			return config{}, errors.New("archive metrics endpoint requires --schedule")
+		}
+		if err := validateMetricsAddress(cfg.metricsAddr); err != nil {
+			return config{}, errors.New("invalid archive metrics address")
+		}
+	}
 	cfg.partitionDate = *partition
 	return cfg, nil
+}
+
+func validateMetricsAddress(address string) error {
+	_, rawPort, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("metrics port must be between 1 and 65535")
+	}
+	return nil
 }
 
 func validPartition(value string) bool {
