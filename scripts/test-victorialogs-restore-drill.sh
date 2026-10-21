@@ -84,6 +84,19 @@ rtk proxy curl -fsS --max-time 10 -X POST \
 	-H 'Content-Type: application/stream+json' \
 	--data-binary "{\"_time\":\"${partition_day}T12:34:56Z\",\"_msg\":\"restore drill ${marker}\",\"drill_marker\":\"${marker}\"}" \
 	"$source_url/insert/jsonline" >/dev/null
+source_query=''
+for _ in {1..30}; do
+	if source_query="$(rtk proxy curl -fsS --max-time 5 -X POST \
+		--data-urlencode "query=drill_marker:${marker}" \
+		"$source_url/select/logsql/query" 2>/dev/null)" && [[ "$source_query" == *"$marker"* ]]; then
+		break
+	fi
+	rtk proxy sleep 1
+done
+if [[ "$source_query" != *"$marker"* ]]; then
+	printf 'Source VictoriaLogs did not expose inserted marker %s before snapshot. Response: %s\n' "$marker" "$source_query" >&2
+	exit 1
+fi
 
 restore_destination="$workdir/verified-download"
 LOGVAULT_VLOGS_ENDPOINT="$source_url" \
@@ -99,9 +112,15 @@ rtk proxy cp -a "$restore_destination/snapshot-0000/." "$partition_path/"
 
 restore_started=1
 restore_url="$(start_victorialogs "$restore_container" "$restore_storage")"
-result="$(rtk proxy curl -fsS --max-time 30 -X POST \
-	--data-urlencode "query=_time:${partition_day}Z AND drill_marker:${marker}" \
-	"$restore_url/select/logsql/query")"
+result=''
+for _ in {1..30}; do
+	if result="$(rtk proxy curl -fsS --max-time 5 -X POST \
+		--data-urlencode "query=_time:${partition_day}Z AND drill_marker:${marker}" \
+		"$restore_url/select/logsql/query" 2>/dev/null)" && [[ "$result" == *"$marker"* ]]; then
+		break
+	fi
+	rtk proxy sleep 1
+done
 if [[ "$result" != *"$marker"* ]]; then
 	printf 'Restored query did not return marker %s. Response: %s\n' "$marker" "$result" >&2
 	exit 1

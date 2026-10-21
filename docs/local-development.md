@@ -83,6 +83,17 @@ The worker still requires the Kubernetes Lease, ledger proof API, VictoriaLogs s
 
 For an explicit A-preferred, B-secondary fallback, also configure `LOGVAULT_SECONDARY_SOURCE_INSTANCE`, `LOGVAULT_SECONDARY_SNAPSHOT_ROOT`, and `LOGVAULT_SECONDARY_VICTORIALOGS_URL` (plus the optional `LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY`). The command probes A's bounded `/metrics` endpoint before each partition and again after a failed A archive; B is attempted only when A is unhealthy. B's own ledger proof is still required before snapshot/commit. This process-level mode requires both snapshot roots to be mounted and accessible to the worker. It does not coordinate snapshots across independent A/B PVCs or replace a production Controller deployment.
 
+For workers that each mount only their own PVC, run the same scheduled command in both VictoriaLogs pods with the same Region, partition identity, Lease name/namespace, archive bucket, mutable state bucket, and ledger view. Give the workers distinct `LOGVAULT_LEASE_HOLDER` values. Configure A with its local `LOGVAULT_SOURCE_INSTANCE` and `LOGVAULT_SNAPSHOT_ROOT`; configure B with its own local source/root and set:
+
+```sh
+LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL=http://victoria-logs-a:9428 \
+LOGVAULT_ARCHIVE_START_DATE=20261001 \
+LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00 \
+rtk go run ./cmd/logvault-archive --schedule
+```
+
+B probes A's bounded `/metrics` endpoint before each partition and checks again after acquiring that partition's Lease. If A is healthy, B skips without retrying or alerting; if A is unhealthy, B archives from its own snapshot root and must pass ledger proof under B's source identity. The post-Lease probe prevents B from switching state after waiting while A recovers, but health is still a point-in-time check. A reachable `/metrics` endpoint does not prove that A can archive or commit, so this mode prefers an endpoint that is up rather than detecting every archive failure. Keep the two-worker mode separate from the dual-root configuration above; setting both is rejected. This command-level mode removes the need to mount both PVCs in one process, but does not provide a production Controller, deployment manifests, or atomic ownership across health checks.
+
 ## Run the ledger proof service
 
 `cmd/logvault-ledger` stores mutable per-partition receipt state in the S3 bucket named by `LOGVAULT_LEDGER_BUCKET`; keep this bucket separate from the Object Lock archive bucket. It requires `AWS_REGION`, a proof-reader token in `LOGVAULT_LEDGER_BEARER_TOKEN`, a different writer token in `LOGVAULT_LEDGER_WRITER_TOKEN`, and a configured writer identity in `LOGVAULT_LEDGER_WRITER_ID`. The archive worker uses the reader token. Only the writer token can submit batch receipts or seal a target's final sequence range.
