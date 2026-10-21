@@ -74,6 +74,26 @@ rtk go run ./cmd/logvault-restore \
 
 Replace the partition placeholder with the exact `region/date` stored by the archive worker and choose a destination path that does not exist. This command only downloads and verifies the snapshot; production recovery still requires loading it with a compatible VictoriaLogs version, querying the recovered partition, and recording the approved RTO evidence.
 
+## Run a real VictoriaLogs restore and query drill
+
+This drill starts the official, pinned `victoriametrics/victoria-logs:v1.53.0` image, inserts a unique marker into the fixed UTC partition `20251201`, snapshots that partition through the real VictoriaLogs partition management API, archives the snapshot through MinIO, and runs `logvault-restore`. It then copies the verified `snapshot-0000` contents into a fresh VictoriaLogs `partitions/20251201` directory, starts a second instance of the same image, and confirms the marker is queryable. The source and restored instances use separate temporary storage directories.
+
+First start and initialize MinIO as described above. The archive bucket must have Object Lock enabled and the state bucket must be separate and mutable. Then run this from the repository root:
+
+```sh
+LOGVAULT_MINIO_ENDPOINT=http://localhost:9000 \
+LOGVAULT_MINIO_ACCESS_KEY=logvault-local \
+LOGVAULT_MINIO_SECRET_KEY=logvault-local-secret \
+LOGVAULT_MINIO_BUCKET=logvault-archive-local \
+LOGVAULT_MINIO_STATE_BUCKET=logvault-state-local \
+LOGVAULT_MINIO_REGION=us-east-1 \
+rtk proxy bash scripts/test-victorialogs-restore-drill.sh
+```
+
+Docker and a healthy MinIO endpoint are required; the script reports `SKIP` if either is unavailable. It pins the VictoriaLogs image tag, shares the same absolute host path with the source container so the Go test can read the API-returned snapshot files, and removes both VictoriaLogs containers and the temporary directories on exit. The test uses a unique archive region/state identity for each run and invokes `/internal/partition/snapshot/create`, `/internal/partition/snapshot/list`, and `/internal/partition/snapshot/delete` with POST requests. For VictoriaLogs v1.53.0 these partition management endpoints require POST; the test supplies `partitionManageAuthKey` through the documented `authKey` query parameter.
+
+Each successful archive writes a small set of data, Manifest, and commit objects to the Object Lock archive bucket. The local bucket uses COMPLIANCE retention, so these test objects cannot be deleted early; use unique run identities and let retention expire, or remove the local MinIO volume only when its retained test data is no longer needed. This drill proves the pinned local image's snapshot-to-S3-to-restore-to-query path; it does not replace testing against the exact VictoriaLogs version and deployment configuration used in production.
+
 ## Stop or reset
 
 Stop containers while preserving the local MinIO data:
