@@ -42,7 +42,7 @@ rtk docker run --rm --network logvault_default --entrypoint /bin/sh \
 
 ## Run S3 integration tests
 
-To start and initialize the Compose MinIO service and run all tagged S3/archive integration tests in one step:
+To start and initialize the Compose MinIO service and run all tagged S3/archive/ledger integration tests in one step:
 
 ```sh
 rtk proxy bash scripts/test-minio-integration.sh
@@ -50,7 +50,7 @@ rtk proxy bash scripts/test-minio-integration.sh
 
 The harness reuses the Compose MinIO service when it is already running, keeps its container and persistent volume by default, and refuses to initialize a healthy MinIO endpoint that is not owned by this Compose project. Pass `--down-after` to stop the Compose services after the tests; the volume remains intact.
 
-You can also run the tagged S3 and archive state-store integration tests directly after the manual setup above:
+You can also run the tagged S3, archive state-store, and ledger CAS integration tests directly after the manual setup above:
 
 ```sh
 LOGVAULT_MINIO_ENDPOINT=http://localhost:9000 \
@@ -58,11 +58,12 @@ LOGVAULT_MINIO_ACCESS_KEY=logvault-local \
 LOGVAULT_MINIO_SECRET_KEY=logvault-local-secret \
 LOGVAULT_MINIO_BUCKET=logvault-archive-local \
 LOGVAULT_MINIO_STATE_BUCKET=logvault-state-local \
+LOGVAULT_MINIO_LEDGER_BUCKET=logvault-state-local \
 LOGVAULT_MINIO_REGION=us-east-1 \
-rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... -count=1
+rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... ./internal/ledger/... -count=1
 ```
 
-The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, and state-store ETag CAS. Because the archive bucket uses Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive state must use the separate `logvault-state-local` bucket with conditional `PutObject` writes; never point `S3StateStore` at the Object Lock archive bucket.
+The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, archive state ETag CAS, and concurrent ledger receipt writes through S3 ETag CAS. The ledger test uses a timestamped key prefix in the mutable state bucket. Because archive objects use Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive and ledger state must use a mutable bucket with conditional `PutObject` writes; never point them at the Object Lock archive bucket.
 
 ## Run the scheduled worker mode
 
@@ -77,7 +78,26 @@ LOGVAULT_ARCHIVE_RETRY_MAX=1m \
 rtk go run ./cmd/logvault-archive --schedule
 ```
 
-The worker still requires the Kubernetes Lease, ledger proof API, VictoriaLogs snapshot directory, separate archive/state buckets, and their credentials described by `cmd/logvault-archive`. `LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND` optionally limits uploads for this process's S3 Store. SIGTERM and SIGINT cancel current work and stop the scheduler. Each daily sweep rescans from `LOGVAULT_ARCHIVE_START_DATE`; already committed dates are skipped by the archive state, while exhausted retries are written to stderr and retried on the next sweep. This process mode has no alert integration or A/B source priority/health failover policy and is not a complete production Controller deployment.
+The worker still requires the Kubernetes Lease, ledger proof API, VictoriaLogs snapshot directory, separate archive/state buckets, and their credentials described by `cmd/logvault-archive`. `LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND` optionally limits uploads for this process's S3 Store. SIGTERM and SIGINT cancel current work and stop the scheduler. Each daily sweep rescans from `LOGVAULT_ARCHIVE_START_DATE`; already committed dates are skipped by the archive state, while exhausted retries are written to stderr and retried on the next sweep. To also send a sanitized webhook event when retries are exhausted, configure `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` and optionally `LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN`. HTTPS is required except for loopback HTTP, redirects are not followed, and the payload contains only the event name, partition date, and attempt count. This process mode has no A/B source priority/health failover policy and is not a complete production Controller deployment.
+
+## Run the ledger proof service
+
+`cmd/logvault-ledger` stores mutable per-partition receipt state in the S3 bucket named by `LOGVAULT_LEDGER_BUCKET`; keep this bucket separate from the Object Lock archive bucket. It requires `AWS_REGION`, a proof-reader token in `LOGVAULT_LEDGER_BEARER_TOKEN`, a different writer token in `LOGVAULT_LEDGER_WRITER_TOKEN`, and a configured writer identity in `LOGVAULT_LEDGER_WRITER_ID`. The archive worker uses the reader token. Only the writer token can submit batch receipts or seal a target's final sequence range.
+
+```sh
+AWS_REGION=us-east-1 \
+LOGVAULT_LEDGER_BUCKET=logvault-state-local \
+LOGVAULT_LEDGER_BEARER_TOKEN='replace-with-reader-token-at-least-32-chars' \
+LOGVAULT_LEDGER_WRITER_TOKEN='replace-with-different-writer-token-32-chars' \
+LOGVAULT_LEDGER_WRITER_ID=trusted-collector-a \
+LOGVAULT_S3_ENDPOINT=http://localhost:9000 \
+LOGVAULT_S3_FORCE_PATH_STYLE=true \
+AWS_ACCESS_KEY_ID=logvault-local \
+AWS_SECRET_ACCESS_KEY='replace-with-local-secret' \
+rtk go run ./cmd/logvault-ledger
+```
+
+The writer submits `POST /v1/receipts`, then seals each delivery target with `POST /v1/partitions/{YYYYMMDD}/targets/{target}/seal`; the archive worker reads `GET /v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`. A proof fails closed until a target has a seal and the successful receipt ranges continuously cover it. These APIs record authenticated writer claims; they do not independently validate event content, Vector ACKs, or source replay. The service must run behind trusted TLS ingress outside local development.
 
 ## Download and verify a committed archive
 

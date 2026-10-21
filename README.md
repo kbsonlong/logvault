@@ -12,11 +12,11 @@
 
 ## 代码实现与本地验证
 
-仓库当前提供可组合、可本地验证的归档库、单分区命令和进程内周期调度模式，仍不是具备来源优先级、健康接管、持久化任务队列和告警控制面的完整生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消；`cmd/logvault-archive` 组合这些组件。`deploy/archive-worker-rbac.yaml` 提供该命令所需的最小 Lease RBAC 示例。
+仓库当前提供可组合、可本地验证的归档库、单分区命令和进程内周期调度模式，仍不是具备来源优先级、健康接管和持久化任务队列的完整生产 Controller：`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消；`cmd/logvault-archive` 组合这些组件。`deploy/archive-worker-rbac.yaml` 提供该命令所需的最小 Lease RBAC 示例。
 
-`internal/ledgerhttp` 已实现账本 HTTP proof 的客户端适配器：它请求 `/v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`，要求响应包含 `schema_version: 1`、匹配请求的 `partition_date` 和 `source_instance`、非空 `ledger_ref` 及 `verified`。HTTPS 为默认要求，仅允许本机回环地址使用 HTTP。该适配器校验响应结构和请求身份绑定，不会证明 `ledger_ref` 指向的内容真实、完整或不可篡改；独立采集账本生产端及其可信性验证仍需建设。迟到数据补档还必须提供 `late_data_ref`，归档库会检查该引用非空并写入 Manifest，但不会核验其目标内容。
+`cmd/logvault-ledger` 与 `internal/ledger` 提供独立的 S3 持久化账本 proof 服务：受信 writer 可提交批次收据和目标封账范围，服务仅在序号连续、封账范围内且目标交付均成功时返回 `verified: true`；分区状态通过 S3 ETag 条件更新。读 proof 的 `LOGVAULT_LEDGER_BEARER_TOKEN` 与写入收据/封账的 `LOGVAULT_LEDGER_WRITER_TOKEN` 必须不同。服务校验 writer 请求、序号覆盖和收据摘要字段，但这些信息仍由 writer 声明；当前尚未接入 Vector source/sink ACK 或独立事件采集端，不能据此证明原始事件未丢失、摘要对应真实事件或账本自身不可篡改。`internal/ledgerhttp` 客户端请求 `/v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`，校验响应结构和请求身份绑定；HTTPS 为默认要求，仅允许本机回环地址使用 HTTP。迟到数据补档还必须提供 `late_data_ref`，归档库会检查该引用非空并写入 Manifest，但不会核验其目标内容。
 
-`cmd/logvault-archive --partition YYYYMMDD` 是一次性、fail-closed 的 in-cluster 入口；`--schedule` 可在共享 VictoriaLogs PVC 的 worker 进程内按 UTC 时间扫描配置起始日期至满足“分区结束后 48 小时”的候选分区，启动时先补扫，并对失败分区退避重试。调度参数见本地开发说明。该调度器每日从起始日期重新扫描，依赖归档状态幂等跳过已提交分区；命令当前只将耗尽重试写入 stderr，不接入告警。A/B 来源优先级和健康接管判定也未实现。命令要求 Kubernetes Lease、VictoriaLogs 快照目录、归档与状态 S3 Bucket、账本 proof API 及相关凭据均已配置；当前 RBAC 文件只示范 Lease 权限，不是完整的生产 Deployment、ServiceAccount 身份配置或对象存储策略。
+`cmd/logvault-archive --partition YYYYMMDD` 是一次性、fail-closed 的 in-cluster 入口；`--schedule` 可在共享 VictoriaLogs PVC 的 worker 进程内按 UTC 时间扫描配置起始日期至满足“分区结束后 48 小时”的候选分区，启动时先补扫，并对失败分区退避重试。调度参数和可选告警配置见本地开发说明。该调度器每日从起始日期重新扫描，依赖归档状态幂等跳过已提交分区；耗尽重试时写入 stderr，并可向配置的 webhook 发送不含原始错误或凭据的固定事件。A/B 来源优先级和健康接管判定仍未实现。命令要求 Kubernetes Lease、VictoriaLogs 快照目录、归档与状态 S3 Bucket、账本 proof API 及相关凭据均已配置；当前 RBAC 文件只示范 Lease 权限，不是完整的生产 Deployment、ServiceAccount 身份配置或对象存储策略。
 
 当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
@@ -24,7 +24,7 @@
 
 `archive.DownloadCommittedArchive` 和 `cmd/logvault-restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
 
-Docker MinIO 初始化、Bucket 权限、一键 S3 集成测试和 VictoriaLogs 恢复查询演练见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需建设独立采集账本及可信 proof 生产端、Controller 部署与告警、A/B 来源优先和健康接管策略，明确多副本全局限速，并完成目标 VictoriaLogs 版本的长周期恢复演练与数值化 RPO/RTO 验收。不能把本地 MinIO 测试或单机调度验证视为生产验收。
+Docker MinIO 初始化、Bucket 权限、一键 S3 集成测试和 VictoriaLogs 恢复查询演练见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需将账本写入端绑定到可信采集器并验证 Vector ACK/重放语义，建设 Controller 部署与来源优先、健康接管策略，明确多副本全局限速，并完成目标 VictoriaLogs 版本的长周期恢复演练与数值化 RPO/RTO 验收。不能把本地 MinIO 测试、writer 自报的账本收据或单机调度验证视为生产验收。
 
 ---
 

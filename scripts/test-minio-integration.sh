@@ -92,9 +92,10 @@ export LOGVAULT_MINIO_ACCESS_KEY="$access_key"
 export LOGVAULT_MINIO_SECRET_KEY="$secret_key"
 export LOGVAULT_MINIO_BUCKET="$archive_bucket"
 export LOGVAULT_MINIO_STATE_BUCKET="$state_bucket"
+export LOGVAULT_MINIO_LEDGER_BUCKET="$state_bucket"
 export LOGVAULT_MINIO_REGION="$region"
 
-rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... -count=1
+rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... ./internal/ledger/... -count=1
 
 if (( started_minio )); then
 	printf '%s\n' 'MinIO was started by this harness and is left running with its persistent volume.'
