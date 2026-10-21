@@ -199,6 +199,8 @@ B 不能只根据 A 的健康检查失败就立即接管。
 
 Vector 双写配置必须明确 source 类型、sink ACK、持久化缓冲、重试与缓冲耗尽行为。只有支持端到端确认的 source 才能依据两个 sink 的处理结果确认上游；不支持确认的 source 不能据此承诺无损。验收需分别模拟 A、B 单个 sink 持续失败及 Agent 重启，检查重放、重复事件和最终对账结果。具体确认语义应按所用 Vector 版本和 source/sink 文档验证，参考 [Vector 端到端确认说明](https://vector.dev/docs/architecture/end-to-end-acknowledgements/)。
 
+根据迁移方案和生产选型反馈，当前需兼容 Vector 0.39.0 的 Kubernetes 文件采集。该版本的 `kubernetes_logs` source 将 `can_acknowledge()` 固定为 `false`，不能把下游双 sink 的失败回传到文件 offset checkpoint；普通 `file` source 支持 ACK，并可在 batch 确认为 Delivered 后推进 checkpoint。Vector sink 的 disk buffer 可提高进程重启后的缓冲耐久性，但不能为不支持 ACK 的 source 补上这条确认链路。若要满足源端重放要求，必须改用 ACK-capable 的文件 source 并验证 CRI 解析、Kubernetes 元数据、轮转和 checkpoint，或引入具备持久化确认语义的上游 spool。该接入方案尚待选定和失败注入验收，当前账本不能证明 Vector source ACK 或双 sink 的实际交付。参考 [Vector 0.39.0 `kubernetes_logs` source](https://raw.githubusercontent.com/vectordotdev/vector/v0.39.0/src/sources/kubernetes_logs/mod.rs#L493-L495) 和 [Vector 0.39.0 `file` source ACK/checkpoint](https://raw.githubusercontent.com/vectordotdev/vector/v0.39.0/src/sources/file.rs#L378-L453)。
+
 ## 6. Kubernetes Lease 锁机制
 
 ### 6.1 设计原则
