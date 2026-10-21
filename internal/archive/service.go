@@ -196,7 +196,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		Files:       []FileEntry{}, CreatedAt: s.now(),
 	}
 	for snapshotIndex, snapshotPath := range snapshotPaths {
-		files, walkErr := s.snapshotFiles(snapshotPath)
+		files, walkErr := s.snapshotFiles(ctx, snapshotPath)
 		if walkErr != nil {
 			return s.fail(ctx, state, etag, walkErr)
 		}
@@ -353,12 +353,37 @@ func (s *Service) cleanupSnapshots(ctx context.Context, state State) (State, err
 }
 
 type localFile struct {
-	path string
-	key  string
-	info os.FileInfo
+	path       string
+	snapshotID string
+	key        string
+	size       int64
+	remote     bool
 }
 
-func (s *Service) snapshotFiles(snapshotPath string) ([]localFile, error) {
+func (s *Service) snapshotFiles(ctx context.Context, snapshotPath string) ([]localFile, error) {
+	if source, ok := s.Source.(SnapshotFileSource); ok {
+		files, err := source.ListSnapshotFiles(ctx, snapshotPath)
+		if err != nil {
+			return nil, fmt.Errorf("list snapshot files %s: %w", snapshotPath, err)
+		}
+		result := make([]localFile, 0, len(files))
+		seen := make(map[string]struct{}, len(files))
+		for _, file := range files {
+			if err := validateSnapshotRelativePath(file.Path); err != nil {
+				return nil, fmt.Errorf("invalid snapshot file path %q: %w", file.Path, err)
+			}
+			if file.Size < 0 {
+				return nil, fmt.Errorf("snapshot file %q has negative size", file.Path)
+			}
+			if _, exists := seen[file.Path]; exists {
+				return nil, fmt.Errorf("snapshot contains duplicate file path %q", file.Path)
+			}
+			seen[file.Path] = struct{}{}
+			result = append(result, localFile{snapshotID: snapshotPath, key: file.Path, size: file.Size, remote: true})
+		}
+		sort.Slice(result, func(i, j int) bool { return result[i].key < result[j].key })
+		return result, nil
+	}
 	root, err := filepath.Abs(s.Config.SnapshotRoot)
 	if err != nil {
 		return nil, err
@@ -396,7 +421,7 @@ func (s *Service) snapshotFiles(snapshotPath string) ([]localFile, error) {
 		if relErr != nil {
 			return relErr
 		}
-		result = append(result, localFile{path: path, key: filepath.ToSlash(rel), info: info})
+		result = append(result, localFile{path: path, key: filepath.ToSlash(rel), size: info.Size()})
 		return nil
 	})
 	if err != nil {
@@ -406,29 +431,64 @@ func (s *Service) snapshotFiles(snapshotPath string) ([]localFile, error) {
 	return result, nil
 }
 
+func validateSnapshotRelativePath(value string) error {
+	if value == "" || strings.Contains(value, "\\") || filepath.IsAbs(value) || strings.HasPrefix(value, "/") {
+		return errors.New("path must be a non-empty relative slash-separated path")
+	}
+	parts := strings.Split(value, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return errors.New("path contains an empty, dot, or parent segment")
+		}
+		if i == 0 && len(part) >= 2 && part[1] == ':' {
+			return errors.New("path must not contain a volume prefix")
+		}
+	}
+	return nil
+}
+
+func (s *Service) openSnapshotFile(ctx context.Context, file localFile) (io.ReadSeekCloser, error) {
+	if file.remote {
+		source := s.Source.(SnapshotFileSource)
+		reader, err := source.OpenSnapshotFile(ctx, file.snapshotID, file.key)
+		if err != nil {
+			return nil, err
+		}
+		if reader == nil {
+			return nil, errors.New("snapshot source returned a nil file reader")
+		}
+		return reader, nil
+	}
+	return os.Open(file.path)
+}
+
 func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID string, retainUntil time.Time, fileKey string, file localFile, state *State, etag *string) (ObjectRef, error) {
-	input, err := os.Open(file.path)
+	input, err := s.openSnapshotFile(ctx, file)
 	if err != nil {
 		return ObjectRef{}, err
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, localReadLimited(ctx, input)); err != nil {
+	hashed, copyErr := io.Copy(hash, localReadLimited(ctx, input))
+	if copyErr != nil {
 		_ = input.Close()
-		return ObjectRef{}, fmt.Errorf("hash snapshot file %s: %w", file.key, err)
+		return ObjectRef{}, fmt.Errorf("hash snapshot file %s: %w", file.key, copyErr)
 	}
 	if err := input.Close(); err != nil {
 		return ObjectRef{}, err
 	}
+	if hashed != file.size {
+		return ObjectRef{}, fmt.Errorf("snapshot file %s size mismatch: read %d bytes, source reported %d", file.key, hashed, file.size)
+	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	key := objectPrefix(partitionDate, attemptID) + "data/" + fileKey
-	if resumable, ok := s.Objects.(ResumableObjectStore); ok && file.info.Size() > 0 {
-		return s.uploadMultipart(ctx, resumable, key, fileKey, file.path, file.info.Size(), digest, retainUntil, state, etag)
+	if resumable, ok := s.Objects.(ResumableObjectStore); ok && file.size > 0 {
+		return s.uploadMultipart(ctx, resumable, key, fileKey, file, file.size, digest, retainUntil, state, etag)
 	}
-	input, err = os.Open(file.path)
+	input, err = s.openSnapshotFile(ctx, file)
 	if err != nil {
 		return ObjectRef{}, err
 	}
-	ref, putErr := s.Objects.PutImmutable(ctx, key, localReadLimited(ctx, input), file.info.Size(), digest, retainUntil)
+	ref, putErr := s.Objects.PutImmutable(ctx, key, localReadLimited(ctx, input), file.size, digest, retainUntil)
 	closeErr := input.Close()
 	if putErr != nil {
 		return ObjectRef{}, fmt.Errorf("upload %s: %w", file.key, putErr)
@@ -452,7 +512,7 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 	return ref, nil
 }
 
-func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStore, key, checkpointKey, path string, size int64, digest string, retainUntil time.Time, state *State, etag *string) (ObjectRef, error) {
+func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStore, key, checkpointKey string, file localFile, size int64, digest string, retainUntil time.Time, state *State, etag *string) (ObjectRef, error) {
 	checkpoint, exists := state.Uploads[checkpointKey]
 	if exists && (checkpoint.Size != size || checkpoint.SHA256 != digest || !checkpoint.RetainUntil.Equal(retainUntil)) {
 		// The snapshot changed since the interrupted upload. Keep the incomplete
@@ -532,21 +592,25 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 	for _, part := range checkpoint.Parts {
 		completed[part.Number] = part
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return ObjectRef{}, err
-	}
-	defer file.Close()
 	for number := int32(1); number <= int32(partCount); number++ {
 		offset := int64(number-1) * checkpoint.PartSize
 		partSize := min64(checkpoint.PartSize, size-offset)
 		if part, ok := completed[number]; ok && part.Size == partSize && part.ETag != "" {
 			continue
 		}
-		partBody := io.NewSectionReader(file, offset, partSize)
-		part, err := store.UploadMultipartPart(ctx, checkpoint, number, localReadLimited(ctx, partBody), partSize)
+		input, err := s.openSnapshotFile(ctx, file)
 		if err != nil {
-			return ObjectRef{}, fmt.Errorf("upload multipart part %d for %s: %w", number, path, err)
+			return ObjectRef{}, fmt.Errorf("open snapshot file %s for multipart part %d: %w", file.key, number, err)
+		}
+		partBody, err := newSeekSectionReader(input, offset, partSize)
+		if err != nil {
+			_ = input.Close()
+			return ObjectRef{}, fmt.Errorf("seek snapshot file %s for multipart part %d: %w", file.key, number, err)
+		}
+		part, uploadErr := store.UploadMultipartPart(ctx, checkpoint, number, localReadLimited(ctx, partBody), partSize)
+		closeErr := input.Close()
+		if uploadErr != nil || closeErr != nil {
+			return ObjectRef{}, fmt.Errorf("upload multipart part %d for %s: %w", number, file.key, errors.Join(uploadErr, closeErr))
 		}
 		completed[number] = part
 		checkpoint.Parts = checkpoint.Parts[:0]
@@ -584,6 +648,60 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 	}
 	ref.SHA256 = digest
 	return ref, nil
+}
+
+// seekSectionReader adapts an io.ReadSeekCloser to a bounded, seekable part
+// reader. Each multipart part gets its own reopened source stream.
+type seekSectionReader struct {
+	reader io.ReadSeeker
+	offset int64
+	length int64
+	pos    int64
+}
+
+func newSeekSectionReader(reader io.ReadSeeker, offset, length int64) (*seekSectionReader, error) {
+	if offset < 0 || length < 0 {
+		return nil, errors.New("invalid section bounds")
+	}
+	if _, err := reader.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return &seekSectionReader{reader: reader, offset: offset, length: length}, nil
+}
+
+func (r *seekSectionReader) Read(p []byte) (int, error) {
+	if r.pos >= r.length {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.length-r.pos {
+		p = p[:r.length-r.pos]
+	}
+	n, err := r.reader.Read(p)
+	r.pos += int64(n)
+	return n, err
+}
+
+func (r *seekSectionReader) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = r.pos + offset
+	case io.SeekEnd:
+		next = r.length + offset
+	default:
+		return 0, errors.New("invalid seek whence")
+	}
+	if next < 0 || next > r.length {
+		return 0, errors.New("seek outside multipart section")
+	}
+	absolute, err := r.reader.Seek(r.offset+next, io.SeekStart)
+	if err != nil {
+		return 0, err
+	}
+	r.pos = next
+	return absolute - r.offset, nil
 }
 
 func (s *Service) persistState(ctx context.Context, state *State, etag *string) (string, error) {
@@ -738,11 +856,16 @@ func (s *Service) needsReconciliation(ctx context.Context, state State, etag str
 }
 
 func (s *Service) validate(date string) error {
-	if s.Config.Region == "" || s.Config.SourceInstance == "" || s.Config.SnapshotRoot == "" {
-		return errors.New("region, source instance and snapshot root are required")
+	if s.Config.Region == "" || s.Config.SourceInstance == "" {
+		return errors.New("region and source instance are required")
 	}
 	if s.Source == nil || s.Objects == nil || s.States == nil || s.Leases == nil || s.Completeness == nil {
 		return errors.New("snapshot source, object store, state store, lease manager and completeness verifier are required")
+	}
+	if s.Config.SnapshotRoot == "" {
+		if _, ok := s.Source.(SnapshotFileSource); !ok {
+			return errors.New("snapshot root is required for local snapshot sources")
+		}
 	}
 	if s.Config.RetentionDays < 366 {
 		return errors.New("retention must be at least 366 days")

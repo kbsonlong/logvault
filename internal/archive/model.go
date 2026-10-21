@@ -193,3 +193,17 @@ type SnapshotSource interface {
 	ListSnapshots(ctx context.Context) ([]string, error)
 	DeleteSnapshot(ctx context.Context, snapshotPath string) error
 }
+
+// SnapshotFile describes one file exposed by a snapshot source. Path is a
+// slash-separated path relative to the snapshot ID returned by CreateSnapshot.
+type SnapshotFile struct {
+	Path string
+	Size int64
+}
+
+// SnapshotFileSource is an optional capability for snapshot sources whose
+// files are not present in the controller's local filesystem.
+type SnapshotFileSource interface {
+	ListSnapshotFiles(ctx context.Context, snapshotID string) ([]SnapshotFile, error)
+	OpenSnapshotFile(ctx context.Context, snapshotID, relativePath string) (io.ReadSeekCloser, error)
+}

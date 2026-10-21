@@ -58,6 +58,87 @@ func TestArchiveCommitsVerifiedSnapshotAndCleansIt(t *testing.T) {
 	}
 }
 
+func TestArchiveReadsRemoteSnapshotFilesWithoutLocalRoot(t *testing.T) {
+	content := []byte("remote sidecar snapshot payload")
+	source := &testRemoteSnapshotSource{files: map[string][]byte{"nested/partition.dat": content}}
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	service := testService("", source, states, objects)
+	service.Config.SnapshotRoot = ""
+
+	got, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusCommitted || !source.deleted || source.lastDeleted != "sidecar-snapshot-20261019" {
+		t.Fatalf("remote snapshot lifecycle: state=%+v deleted=%t id=%q", got, source.deleted, source.lastDeleted)
+	}
+	if source.lastOpenedID != source.lastListedID || source.lastOpenedPath != "nested/partition.dat" {
+		t.Fatalf("opened remote file by unexpected identity: id=%q listed=%q path=%q", source.lastOpenedID, source.lastListedID, source.lastOpenedPath)
+	}
+	if !strings.Contains(got.Committed.Manifest.Key, "manifest.json") {
+		t.Fatalf("manifest missing from committed archive: %+v", got.Committed)
+	}
+	var dataObject []byte
+	for key, stored := range objects.values {
+		if strings.Contains(key, "/data/snapshot-0000/nested/partition.dat") {
+			dataObject = stored.content
+		}
+	}
+	if !bytes.Equal(dataObject, content) {
+		t.Fatalf("archived remote data = %q, want %q", dataObject, content)
+	}
+}
+
+func TestArchiveResumesMultipartUploadFromRemoteSnapshotSource(t *testing.T) {
+	content := bytes.Repeat([]byte("r"), int(minS3UploadPartSize)+1)
+	source := &testRemoteSnapshotSource{files: map[string][]byte{"partition.dat": content}}
+	states := newTestStateStore()
+	objects := newTestMultipartStore()
+	objects.failPartNumber = 2
+	service := testService("", source, states, objects)
+	service.Config.SnapshotRoot = ""
+	service.Config.UploadPartSize = minS3UploadPartSize
+
+	first, err := service.Archive(context.Background(), "20261019")
+	if err == nil || len(first.Uploads) != 1 || len(first.SnapshotPaths) != 1 || first.SnapshotPaths[0] != source.snapshotID {
+		t.Fatalf("remote multipart interruption was not retained: state=%+v err=%v", first, err)
+	}
+	checkpoint := first.Uploads["snapshot-0000/partition.dat"]
+	if len(checkpoint.Parts) != 1 || source.opens < 3 {
+		t.Fatalf("first multipart progress/open count: checkpoint=%+v opens=%d", checkpoint, source.opens)
+	}
+	persisted := states.states[first.PartitionID]
+	persisted.Status = StatusUploading
+	states.states[first.PartitionID] = cloneTestState(persisted)
+	partOneUploads := objects.partUploads[checkpoint.UploadID][1]
+
+	second, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Status != StatusCommitted || len(second.Uploads) != 0 || source.created != 1 || !source.deleted {
+		t.Fatalf("remote multipart retry did not complete: state=%+v created=%d deleted=%t", second, source.created, source.deleted)
+	}
+	if objects.partUploads[checkpoint.UploadID][1] != partOneUploads {
+		t.Fatal("remote multipart resume re-uploaded completed part 1")
+	}
+}
+
+func TestRemoteSnapshotPathsAreValidatedBeforeOpening(t *testing.T) {
+	for _, unsafe := range []string{"", "/absolute", `C:\\absolute`, `nested\\file`, "nested//file", "nested/./file", "nested/../file"} {
+		t.Run(fmt.Sprintf("%q", unsafe), func(t *testing.T) {
+			source := &testRemoteSnapshotSource{files: map[string][]byte{unsafe: []byte("x")}}
+			service := testService("", source, newTestStateStore(), newTestObjectStore())
+			service.Config.SnapshotRoot = ""
+			got, err := service.Archive(context.Background(), "20261019")
+			if err == nil || got.Status != StatusFailed || source.opens != 0 {
+				t.Fatalf("unsafe remote path accepted: state=%+v err=%v opens=%d", got, err, source.opens)
+			}
+		})
+	}
+}
+
 func TestCommittedSnapshotCleanupFailureRemainsRetryable(t *testing.T) {
 	root := t.TempDir()
 	cleanupFailure := errors.New("injected snapshot cleanup failure")
@@ -459,6 +540,58 @@ type testSnapshotSource struct {
 	content   []byte
 	onCreate  func()
 }
+
+type testRemoteSnapshotSource struct {
+	files          map[string][]byte
+	snapshotID     string
+	created        int
+	deleted        bool
+	lastDeleted    string
+	lastListedID   string
+	lastOpenedID   string
+	lastOpenedPath string
+	opens          int
+}
+
+func (s *testRemoteSnapshotSource) CreateSnapshot(context.Context, string) ([]string, error) {
+	s.created++
+	if s.snapshotID == "" {
+		s.snapshotID = "sidecar-snapshot-20261019"
+	}
+	return []string{s.snapshotID}, nil
+}
+
+func (s *testRemoteSnapshotSource) ListSnapshots(context.Context) ([]string, error) { return nil, nil }
+
+func (s *testRemoteSnapshotSource) DeleteSnapshot(_ context.Context, snapshotID string) error {
+	s.deleted = true
+	s.lastDeleted = snapshotID
+	return nil
+}
+
+func (s *testRemoteSnapshotSource) ListSnapshotFiles(_ context.Context, snapshotID string) ([]SnapshotFile, error) {
+	s.lastListedID = snapshotID
+	files := make([]SnapshotFile, 0, len(s.files))
+	for path, content := range s.files {
+		files = append(files, SnapshotFile{Path: path, Size: int64(len(content))})
+	}
+	return files, nil
+}
+
+func (s *testRemoteSnapshotSource) OpenSnapshotFile(_ context.Context, snapshotID, relativePath string) (io.ReadSeekCloser, error) {
+	content, ok := s.files[relativePath]
+	if !ok {
+		return nil, fmt.Errorf("remote file not found: %s", relativePath)
+	}
+	s.lastOpenedID = snapshotID
+	s.lastOpenedPath = relativePath
+	s.opens++
+	return &remoteReadSeekCloser{Reader: bytes.NewReader(content)}, nil
+}
+
+type remoteReadSeekCloser struct{ *bytes.Reader }
+
+func (*remoteReadSeekCloser) Close() error { return nil }
 
 func (s *testSnapshotSource) CreateSnapshot(context.Context, string) ([]string, error) {
 	if s.onCreate != nil {
