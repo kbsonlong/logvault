@@ -12,7 +12,7 @@
 
 ## 代码实现与本地验证
 
-仓库当前提供可组合、可本地验证的归档库、单分区命令和进程内周期调度模式。命令层支持同一进程访问双 PVC 的 A 首选/B 接管，也支持各自挂载本地 PVC 的 A/B 双 Worker 健康门控；但仍不具备生产 Controller、持久化任务队列和完整部署：`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消；`cmd/logvault-archive` 组合这些组件。`deploy/archive-worker-rbac.yaml` 提供该命令所需的最小 Lease RBAC 示例。
+仓库当前提供可组合、可本地验证的归档库、单分区命令和进程内周期调度模式。命令层支持同一进程访问双 PVC 的 A 首选/B 接管，也支持各自挂载本地 PVC 的 A/B 双 Worker 健康门控；当前还没有自定义 Kubernetes Reconciler 或持久化任务队列，也没有经过目标集群验收的完整生产部署。`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消；`cmd/logvault-archive` 组合这些组件。`deploy/archive-controller.yaml` 是远端 Sidecar 模式的双副本 Deployment 示例；`deploy/archive-worker-rbac.yaml` 提供 worker 所需的最小 Lease RBAC 示例。两者都需要按目标集群补齐身份、TLS、网络策略和存储权限并完成验收。
 
 `cmd/logvault-ledger` 与 `internal/ledger` 提供独立的 S3 持久化账本 proof 服务：受信 writer 可提交批次收据和目标封账范围，服务仅在序号连续、封账范围内且目标交付均成功时返回 `verified: true`；分区状态通过 S3 ETag 条件更新。读 proof 的 `LOGVAULT_LEDGER_BEARER_TOKEN` 与写入收据/封账的 `LOGVAULT_LEDGER_WRITER_TOKEN` 必须不同。服务校验 writer 请求、序号覆盖和收据摘要字段，但这些信息仍由 writer 声明；当前尚未接入 Vector source/sink ACK 或独立事件采集端，不能据此证明原始事件未丢失、摘要对应真实事件或账本自身不可篡改。`internal/ledgerhttp` 客户端请求 `/v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`，校验响应结构和请求身份绑定；HTTPS 为默认要求，仅允许本机回环地址使用 HTTP。迟到数据补档还必须提供 `late_data_ref`，归档库会检查该引用非空并写入 Manifest，但不会核验其目标内容。
 
@@ -28,7 +28,7 @@
 
 另一种进程级 A/B 接管模式通过 `LOGVAULT_SECONDARY_SOURCE_INSTANCE`、`LOGVAULT_SECONDARY_SNAPSHOT_ROOT` 和 `LOGVAULT_SECONDARY_VICTORIALOGS_URL` 配置 B（可选 `LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY`）。它只适用于同一进程能访问 A、B 两份快照根目录的情况；A 不健康或 A 归档失败且健康探测失败时才尝试 B。双 Worker 与同进程双根目录模式互斥，不能同时配置。
 
-Docker MinIO 初始化、Bucket 权限、一键 S3 集成测试和 VictoriaLogs 恢复查询演练见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需将账本写入端绑定到可信采集器并验证 Vector ACK/重放语义，建设独立协调 A、B PVC 的 Controller 部署，明确多副本全局限速，并完成目标 VictoriaLogs 版本的长周期恢复演练与数值化 RPO/RTO 验收。不能把本地 MinIO 测试、writer 自报的账本收据或单机调度验证视为生产验收。
+Docker MinIO 初始化、Bucket 权限、一键 S3 集成测试和 VictoriaLogs 恢复查询演练见[本地 MinIO 开发说明](docs/local-development.md)。生产接入仍需将账本写入端绑定到可信采集器并验证 Vector ACK/重放语义，完善并在目标集群验收 A、B PVC 的 Controller/Sidecar 部署，明确多副本全局限速，并完成目标 VictoriaLogs 版本的长周期恢复演练与数值化 RPO/RTO 验收。不能把本地 MinIO 测试、writer 自报的账本收据或单机调度验证视为生产验收。
 
 ---
 
