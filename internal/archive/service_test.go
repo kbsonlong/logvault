@@ -204,6 +204,35 @@ func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	}
 }
 
+func TestArchiveRetainsMultipartCheckpointWhenCompletionStateCASFails(t *testing.T) {
+	root := t.TempDir()
+	source := &testSnapshotSource{root: root, content: bytes.Repeat([]byte("c"), int(minS3UploadPartSize)+1)}
+	states := newTestStateStore()
+	objects := newTestMultipartStore()
+	service := testService(root, source, states, objects)
+	service.Config.UploadPartSize = minS3UploadPartSize
+	objects.onComplete = func() { states.failNextCAS = true }
+
+	first, err := service.Archive(context.Background(), "20261019")
+	if err == nil || first.Status != StatusFailed || len(first.Uploads) != 1 {
+		t.Fatalf("first archive should retain its completed MPU checkpoint: state=%+v err=%v", first, err)
+	}
+	if len(objects.completed) != 1 {
+		t.Fatalf("completed objects = %v, want one completed data object", objects.completed)
+	}
+
+	second, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Status != StatusCommitted || len(second.Uploads) != 0 || second.Committed == nil {
+		t.Fatalf("retry did not recover and commit completed MPU: %+v", second)
+	}
+	if source.created != 1 || len(objects.completed) != 1 {
+		t.Fatalf("retry recreated snapshot or retransmitted object: snapshots=%d completed=%v", source.created, objects.completed)
+	}
+}
+
 func TestArchiveSourceSwitchSupersedesAttemptAndAbortsBeforeSnapshot(t *testing.T) {
 	rootA, rootB := t.TempDir(), t.TempDir()
 	sourceA := &testSnapshotSource{root: rootA, content: bytes.Repeat([]byte("a"), int(minS3UploadPartSize)+1)}
@@ -386,8 +415,9 @@ func (s *testSnapshotSource) DeleteSnapshot(_ context.Context, path string) erro
 }
 
 type testStateStore struct {
-	states map[string]State
-	etags  map[string]int
+	states      map[string]State
+	etags       map[string]int
+	failNextCAS bool
 }
 
 func newTestStateStore() *testStateStore {
@@ -412,6 +442,10 @@ func (s *testStateStore) Create(_ context.Context, state State) (string, error) 
 }
 
 func (s *testStateStore) CompareAndSwap(_ context.Context, state State, etag string) (string, error) {
+	if s.failNextCAS {
+		s.failNextCAS = false
+		return "", errors.New("injected state CAS failure")
+	}
 	if _, ok := s.states[state.PartitionID]; !ok || etag != fmt.Sprint(s.etags[state.PartitionID]) {
 		return "", ErrConflict
 	}
@@ -506,6 +540,7 @@ type testMultipartStore struct {
 	failPartNumber int32
 	failedOnce     bool
 	completed      []string
+	onComplete     func()
 	abortErr       error
 	aborted        []string
 	onAbort        func(string)
@@ -586,6 +621,9 @@ func (s *testMultipartStore) CompleteMultipart(_ context.Context, checkpoint Mul
 	}
 	s.completed = append(s.completed, checkpoint.Key)
 	delete(s.parts, checkpoint.UploadID)
+	if s.onComplete != nil {
+		s.onComplete()
+	}
 	return ref, nil
 }
 

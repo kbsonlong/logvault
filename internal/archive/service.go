@@ -483,6 +483,7 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 				if actualSize == size && hex.EncodeToString(actualHash.Sum(nil)) == digest {
 					delete(state.Uploads, checkpointKey)
 					if _, persistErr := s.persistState(ctx, state, etag); persistErr != nil {
+						state.Uploads[checkpointKey] = checkpoint
 						return ObjectRef{}, fmt.Errorf("persist completed multipart upload: %w", persistErr)
 					}
 					ref.Size = actualSize
@@ -557,6 +558,7 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 	}
 	delete(state.Uploads, checkpointKey)
 	if _, err := s.persistState(ctx, state, etag); err != nil {
+		state.Uploads[checkpointKey] = checkpoint
 		return ObjectRef{}, fmt.Errorf("persist completed multipart upload: %w", err)
 	}
 	ref.SHA256 = digest
