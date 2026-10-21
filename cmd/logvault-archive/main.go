@@ -21,45 +21,50 @@ import (
 	"logvault/internal/kubelease"
 	"logvault/internal/ledgerhttp"
 	"logvault/internal/s3store"
+	"logvault/internal/snapshotapi"
 	"logvault/internal/vlogs"
 )
 
 type config struct {
-	partitionDate         string
-	schedule              bool
-	startDate             string
-	scheduleRunAt         time.Duration
-	retryAttempts         int
-	retryBase             time.Duration
-	retryMax              time.Duration
-	region                string
-	source                string
-	snapshotRoot          string
-	vlogsURL              string
-	vlogsAuthKey          string
-	secondarySource       string
-	secondarySnapshotRoot string
-	secondaryVlogsURL     string
-	secondaryAuthKey      string
-	standbyPreferredURL   string
-	archiveBucket         string
-	stateBucket           string
-	s3Region              string
-	s3Endpoint            string
-	accessKey             string
-	secretKey             string
-	sessionToken          string
-	kmsKeyID              string
-	uploadRate            int64
-	localReadRate         int64
-	retentionDays         int
-	namespace             string
-	leaseHolder           string
-	ledgerURL             string
-	ledgerToken           string
-	alertWebhook          string
-	alertToken            string
-	metricsAddr           string
+	partitionDate             string
+	schedule                  bool
+	startDate                 string
+	scheduleRunAt             time.Duration
+	retryAttempts             int
+	retryBase                 time.Duration
+	retryMax                  time.Duration
+	region                    string
+	source                    string
+	snapshotRoot              string
+	vlogsURL                  string
+	vlogsAuthKey              string
+	snapshotAPIURL            string
+	snapshotAPIToken          string
+	secondarySource           string
+	secondarySnapshotRoot     string
+	secondaryVlogsURL         string
+	secondaryAuthKey          string
+	secondarySnapshotAPIURL   string
+	secondarySnapshotAPIToken string
+	standbyPreferredURL       string
+	archiveBucket             string
+	stateBucket               string
+	s3Region                  string
+	s3Endpoint                string
+	accessKey                 string
+	secretKey                 string
+	sessionToken              string
+	kmsKeyID                  string
+	uploadRate                int64
+	localReadRate             int64
+	retentionDays             int
+	namespace                 string
+	leaseHolder               string
+	ledgerURL                 string
+	ledgerToken               string
+	alertWebhook              string
+	alertToken                string
+	metricsAddr               string
 }
 
 func main() {
@@ -99,7 +104,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	if err != nil {
 		return errors.New("configure archive state store")
 	}
-	source, err := vlogs.NewClient(cfg.vlogsURL, nil, cfg.vlogsAuthKey, cfg.snapshotRoot)
+	source, err := newSnapshotSource(cfg.snapshotAPIURL, cfg.snapshotAPIToken, cfg.vlogsURL, cfg.vlogsAuthKey, cfg.snapshotRoot)
 	if err != nil {
 		return errors.New("configure VictoriaLogs snapshot source")
 	}
@@ -144,7 +149,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		localService.Leases = standbyLeaseManager{leases: leases, preferredHealthy: probe.Healthy}
 		archiver = standbyArchiver{local: &localService, preferredHealthy: probe.Healthy}
 	} else if cfg.secondarySource != "" {
-		secondarySource, err := vlogs.NewClient(cfg.secondaryVlogsURL, nil, cfg.secondaryAuthKey, cfg.secondarySnapshotRoot)
+		secondarySource, err := newSnapshotSource(cfg.secondarySnapshotAPIURL, cfg.secondarySnapshotAPIToken, cfg.secondaryVlogsURL, cfg.secondaryAuthKey, cfg.secondarySnapshotRoot)
 		if err != nil {
 			return errors.New("configure secondary VictoriaLogs snapshot source")
 		}
@@ -241,6 +246,13 @@ func (l *readyHTTPListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
+func newSnapshotSource(apiURL, apiToken, vlogsURL, authKey, snapshotRoot string) (archive.SnapshotSource, error) {
+	if apiURL != "" {
+		return snapshotapi.NewClient(apiURL, apiToken, nil)
+	}
+	return vlogs.NewClient(vlogsURL, nil, authKey, snapshotRoot)
+}
+
 func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if getenv == nil {
 		return config{}, errors.New("environment lookup is required")
@@ -310,35 +322,65 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if cfg.source, err = get("LOGVAULT_SOURCE_INSTANCE"); err != nil {
 		return config{}, err
 	}
-	if cfg.snapshotRoot, err = get("LOGVAULT_SNAPSHOT_ROOT"); err != nil {
-		return config{}, err
-	}
-	if cfg.vlogsURL, err = get("LOGVAULT_VICTORIALOGS_URL"); err != nil {
-		return config{}, err
-	}
+	cfg.snapshotRoot = strings.TrimSpace(getenv("LOGVAULT_SNAPSHOT_ROOT"))
+	cfg.vlogsURL = strings.TrimSpace(getenv("LOGVAULT_VICTORIALOGS_URL"))
 	cfg.vlogsAuthKey = strings.TrimSpace(getenv("LOGVAULT_VICTORIALOGS_AUTH_KEY"))
+	cfg.snapshotAPIURL = strings.TrimSpace(getenv("LOGVAULT_SIDECAR_API_URL"))
+	cfg.snapshotAPIToken = strings.TrimSpace(getenv("LOGVAULT_SIDECAR_BEARER_TOKEN"))
+	if cfg.snapshotAPIURL == "" {
+		if cfg.snapshotRoot == "" || cfg.vlogsURL == "" {
+			return config{}, errors.New("local snapshot mode requires LOGVAULT_SNAPSHOT_ROOT and LOGVAULT_VICTORIALOGS_URL")
+		}
+		if cfg.snapshotAPIToken != "" {
+			return config{}, errors.New("sidecar bearer token requires LOGVAULT_SIDECAR_API_URL")
+		}
+	} else {
+		if cfg.snapshotRoot != "" || cfg.snapshotAPIToken == "" {
+			return config{}, errors.New("sidecar API mode requires LOGVAULT_SIDECAR_BEARER_TOKEN and forbids LOGVAULT_SNAPSHOT_ROOT")
+		}
+		if cfg.vlogsAuthKey != "" {
+			return config{}, errors.New("VictoriaLogs auth key belongs in the snapshot sidecar")
+		}
+		if _, err := snapshotapi.NewClient(cfg.snapshotAPIURL, cfg.snapshotAPIToken, nil); err != nil {
+			return config{}, errors.New("invalid snapshot sidecar API configuration")
+		}
+	}
 	cfg.secondarySource = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SOURCE_INSTANCE"))
 	cfg.secondarySnapshotRoot = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SNAPSHOT_ROOT"))
 	cfg.secondaryVlogsURL = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_URL"))
 	cfg.secondaryAuthKey = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"))
+	cfg.secondarySnapshotAPIURL = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SIDECAR_API_URL"))
+	cfg.secondarySnapshotAPIToken = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SIDECAR_BEARER_TOKEN"))
 	cfg.standbyPreferredURL = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"))
-	secondarySettings := []string{cfg.secondarySource, cfg.secondarySnapshotRoot, cfg.secondaryVlogsURL}
-	secondaryPresent := 0
-	for _, value := range secondarySettings {
-		if value != "" {
-			secondaryPresent++
-		}
-	}
-	if secondaryPresent == 0 && cfg.secondaryAuthKey != "" {
+	secondaryPresent := cfg.secondarySource != "" || cfg.secondarySnapshotRoot != "" || cfg.secondaryVlogsURL != "" || cfg.secondaryAuthKey != "" || cfg.secondarySnapshotAPIURL != "" || cfg.secondarySnapshotAPIToken != ""
+	if !secondaryPresent && cfg.secondaryAuthKey != "" {
 		return config{}, errors.New("secondary VictoriaLogs auth key requires a configured secondary source")
 	}
-	if secondaryPresent != 0 && secondaryPresent != len(secondarySettings) {
-		return config{}, errors.New("secondary source instance, snapshot root, and VictoriaLogs URL must be configured together")
+	if secondaryPresent {
+		localSecondary := cfg.secondarySnapshotRoot != "" || cfg.secondaryVlogsURL != "" || cfg.secondaryAuthKey != ""
+		remoteSecondary := cfg.secondarySnapshotAPIURL != "" || cfg.secondarySnapshotAPIToken != ""
+		if cfg.secondarySource == "" || localSecondary == remoteSecondary {
+			return config{}, errors.New("secondary source requires exactly one complete local or sidecar API configuration")
+		}
+		if localSecondary && (cfg.secondarySnapshotRoot == "" || cfg.secondaryVlogsURL == "") {
+			return config{}, errors.New("secondary local source requires snapshot root and VictoriaLogs URL")
+		}
+		if remoteSecondary {
+			if cfg.secondarySnapshotAPIURL == "" || cfg.secondarySnapshotAPIToken == "" || cfg.secondarySnapshotRoot != "" || cfg.secondaryAuthKey != "" {
+				return config{}, errors.New("secondary sidecar API mode requires URL and token and forbids local snapshot settings")
+			}
+			if _, err := snapshotapi.NewClient(cfg.secondarySnapshotAPIURL, cfg.secondarySnapshotAPIToken, nil); err != nil {
+				return config{}, errors.New("invalid secondary snapshot sidecar API configuration")
+			}
+		}
 	}
-	if secondaryPresent == len(secondarySettings) && cfg.secondarySource == cfg.source {
+	if secondaryPresent && cfg.vlogsURL == "" {
+		return config{}, errors.New("secondary source selection requires LOGVAULT_VICTORIALOGS_URL for the primary health probe")
+	}
+	if secondaryPresent && cfg.secondarySource == cfg.source {
 		return config{}, errors.New("primary and secondary source instances must differ")
 	}
-	if cfg.standbyPreferredURL != "" && secondaryPresent != 0 {
+	if cfg.standbyPreferredURL != "" && secondaryPresent {
 		return config{}, errors.New("standby preferred URL cannot be combined with secondary source settings")
 	}
 	if cfg.archiveBucket, err = get("LOGVAULT_ARCHIVE_BUCKET"); err != nil {

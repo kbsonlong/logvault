@@ -88,8 +88,8 @@ LogVault 负责将 VictoriaLogs 在线日志安全地归档到 Amazon S3，并�
 | Vector Agent | 对两个 VictoriaLogs Single 独立双写 |
 | VictoriaLogs A | 正常情况下的首选归档来源 |
 | VictoriaLogs B | 在线冗余和归档故障接管来源 |
-| Backup Sidecar | 与本地 VictoriaLogs 共用 Pod 和 PVC，创建快照、上传 S3 |
-| LogVault Archive Controller | 管理归档状态、Kubernetes Lease、重试和故障接管 |
+| Backup Sidecar | 与本地 VictoriaLogs 共用 Pod 和 PVC，创建快照并通过受限 API 提供快照文件 |
+| LogVault Archive Controller | 通过 Sidecar API 读取快照，管理归档状态、Kubernetes Lease、上传、重试和故障接管 |
 | Kubernetes Lease | 控制每个分区归档任务的互斥执行权 |
 | S3 Object Lock | 保护已归档对象在保留期内不被提前删除 |
 | Manifest | 记录分区、文件清单、大小、SHA-256、来源和留存期限 |
@@ -136,7 +136,9 @@ StatefulSet Pod
      +-- /backup-work   # 临时工作目录
 ```
 
-Sidecar 通过 VictoriaLogs 官方分区快照 API 创建快照，然后从共享 PVC 访问快照文件并上传 S3。
+Sidecar 通过 VictoriaLogs 官方分区快照 API 创建快照，并从共享 PVC 提供受认证的文件清单和 Range 读取接口。Controller 使用该接口读取、校验并上传文件到 S3，因此不需要挂载 VictoriaLogs PVC；Lease、归档状态和对象存储权限留在 Controller。Sidecar API 支持创建/列出/删除快照、列出快照文件及按 Range 读取文件，所有路由均要求 Bearer Token，文件路径限制在快照根目录内。非 loopback 监听必须启用 TLS。
+
+当前仓库已提供 `logvault-sidecar` 服务和 Controller 远端 Sidecar 客户端，可用 `LOGVAULT_SIDECAR_API_URL` 与 `LOGVAULT_SIDECAR_BEARER_TOKEN` 启用；此模式下 Controller 不配置快照根目录或 VictoriaLogs 管理密钥。生产部署仍需由平台为 API 配置 TLS、Secret、网络策略和最小权限，并验证 Sidecar/Controller 的 Pod 生命周期及 PVC 故障恢复。
 
 ### 4.2 约束
 
@@ -436,7 +438,7 @@ S3 不提供跨多个对象的事务。因此 LogVault 必须依赖明确的提�
 - 归档状态更新权限应与对象上传权限分离。
 - Lease 的 `get`、`create`、`update`、`patch` 权限仅授予 LogVault Controller。
 
-Sidecar 仅负责本地快照读取和数据上传；归档状态协调由 LogVault Controller 负责，避免每个 Sidecar 都具备完整的任务管理权限。
+Sidecar 仅负责调用 VictoriaLogs 快照管理接口、读取本地快照并通过带 Bearer Token 的 API 提供文件清单和 Range 数据；它不访问 S3、状态存储、账本或 Kubernetes Lease。Controller 通过该 API 读取文件并承担校验和 S3 上传，同时管理状态、账本 proof 与 Lease。Sidecar 的 API 应只允许 Controller 网络访问，远端传输必须使用 TLS，token 应通过 Secret 投递。由于 VictoriaLogs 与 Sidecar 同 Pod 并共享 ServiceAccount，当前实现分离了 Sidecar 与 Controller 的权限，未实现 VictoriaLogs 主容器与 Sidecar 之间的凭证隔离。
 
 ## 12. 恢复流程
 

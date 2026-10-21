@@ -13,6 +13,7 @@ COPY . .
 RUN --mount=type=cache,target=/root/.cache/go-build \
 	mkdir -p /out && \
 	CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags='-s -w' -o /out/logvault-archive ./cmd/logvault-archive && \
+	CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags='-s -w' -o /out/logvault-sidecar ./cmd/logvault-sidecar && \
 	CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags='-s -w' -o /out/logvault-ledger ./cmd/logvault-ledger && \
 	CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags='-s -w' -o /out/logvault-restore ./cmd/logvault-restore
 

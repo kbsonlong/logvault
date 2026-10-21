@@ -104,6 +104,70 @@ func TestParseConfigOptionalValues(t *testing.T) {
 	}
 }
 
+func TestParseConfigUsesRemoteSnapshotSidecar(t *testing.T) {
+	env := testEnv()
+	delete(env, "LOGVAULT_SNAPSHOT_ROOT")
+	delete(env, "LOGVAULT_VICTORIALOGS_URL")
+	env["LOGVAULT_SIDECAR_API_URL"] = "http://127.0.0.1:9465"
+	env["LOGVAULT_SIDECAR_BEARER_TOKEN"] = "sidecar-token"
+	cfg, err := parseWithEnv(env, "--partition=20240101")
+	if err != nil {
+		t.Fatalf("parse remote sidecar config: %v", err)
+	}
+	if cfg.snapshotAPIURL != "http://127.0.0.1:9465" || cfg.snapshotAPIToken != "sidecar-token" || cfg.snapshotRoot != "" {
+		t.Fatalf("remote sidecar config was not parsed: %+v", cfg)
+	}
+
+	for name, change := range map[string]func(map[string]string){
+		"missing token":          func(values map[string]string) { delete(values, "LOGVAULT_SIDECAR_BEARER_TOKEN") },
+		"mixed local root":       func(values map[string]string) { values["LOGVAULT_SNAPSHOT_ROOT"] = "/snapshots" },
+		"non-loopback plaintext": func(values map[string]string) { values["LOGVAULT_SIDECAR_API_URL"] = "http://sidecar.internal:9465" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			values := testEnv()
+			delete(values, "LOGVAULT_SNAPSHOT_ROOT")
+			delete(values, "LOGVAULT_VICTORIALOGS_URL")
+			values["LOGVAULT_SIDECAR_API_URL"] = "http://127.0.0.1:9465"
+			values["LOGVAULT_SIDECAR_BEARER_TOKEN"] = "sidecar-token"
+			change(values)
+			if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
+				t.Fatal("parseConfig accepted invalid remote sidecar configuration")
+			}
+		})
+	}
+}
+
+func TestParseConfigSupportsRemoteSecondarySidecar(t *testing.T) {
+	env := testEnv()
+	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
+	env["LOGVAULT_SECONDARY_SIDECAR_API_URL"] = "https://sidecar-b.example"
+	env["LOGVAULT_SECONDARY_SIDECAR_BEARER_TOKEN"] = "sidecar-b-token"
+	cfg, err := parseWithEnv(env, "--partition=20240101")
+	if err != nil {
+		t.Fatalf("parse remote secondary sidecar: %v", err)
+	}
+	if cfg.secondarySnapshotAPIURL != "https://sidecar-b.example" || cfg.secondarySnapshotAPIToken != "sidecar-b-token" {
+		t.Fatalf("remote secondary sidecar config was not parsed: %+v", cfg)
+	}
+
+	env["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/snapshots-b"
+	if _, err := parseWithEnv(env, "--partition=20240101"); err == nil {
+		t.Fatal("parseConfig accepted mixed secondary local and sidecar modes")
+	}
+}
+
+func TestParseConfigSupportsRemoteSidecarStandbyWorker(t *testing.T) {
+	env := testEnv()
+	delete(env, "LOGVAULT_SNAPSHOT_ROOT")
+	delete(env, "LOGVAULT_VICTORIALOGS_URL")
+	env["LOGVAULT_SIDECAR_API_URL"] = "http://127.0.0.1:9465"
+	env["LOGVAULT_SIDECAR_BEARER_TOKEN"] = "sidecar-token"
+	env["LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"] = "http://victoria-logs-a:9428"
+	if _, err := parseWithEnv(env, "--partition=20240101"); err != nil {
+		t.Fatalf("parse remote standby sidecar config: %v", err)
+	}
+}
+
 func TestParseConfigOptionalSecondarySource(t *testing.T) {
 	env := testEnv()
 	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"

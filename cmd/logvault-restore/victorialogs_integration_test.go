@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"logvault/internal/archive"
 	"logvault/internal/s3store"
+	"logvault/internal/snapshotapi"
 	"logvault/internal/vlogs"
 )
 
@@ -67,14 +69,24 @@ func TestVictoriaLogsMinIORestoreDrill(t *testing.T) {
 
 	partitionDate := "20251201"
 	identity := fmt.Sprintf("restore-drill-%d", time.Now().UTC().UnixNano())
-	client, err := vlogs.NewClient(vlogsEndpoint, &http.Client{Timeout: 30 * time.Second}, os.Getenv("LOGVAULT_VLOGS_AUTH_KEY"), snapshotRoot)
+	source, err := vlogs.NewClient(vlogsEndpoint, &http.Client{Timeout: 30 * time.Second}, os.Getenv("LOGVAULT_VLOGS_AUTH_KEY"), snapshotRoot)
 	if err != nil {
 		t.Fatalf("create VictoriaLogs snapshot client: %v", err)
+	}
+	handler, err := snapshotapi.NewHandler(source, snapshotRoot, "restore-drill-sidecar-token")
+	if err != nil {
+		t.Fatalf("create snapshot sidecar handler: %v", err)
+	}
+	sidecar := httptest.NewServer(handler)
+	defer sidecar.Close()
+	client, err := snapshotapi.NewClient(sidecar.URL, "restore-drill-sidecar-token", sidecar.Client())
+	if err != nil {
+		t.Fatalf("create remote snapshot client: %v", err)
 	}
 	service := archive.Service{
 		Config: archive.Config{
 			Region: identity, SourceInstance: "victoria-logs-restore-drill",
-			SnapshotRoot: snapshotRoot, RetentionDays: 366,
+			RetentionDays: 366,
 		},
 		Source: client, Objects: archive.S3Objects{Store: newStore(archiveBucket)},
 		States: archive.S3StateStore{Store: newStore(stateBucket)},
