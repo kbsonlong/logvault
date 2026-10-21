@@ -59,9 +59,12 @@ func (p *victoriaLogsHealthProbe) Healthy(ctx context.Context) bool {
 // runLeaderScheduler elects one healthy, local archive process. The winner
 // runs the ordinary scheduler in this process and releases the lease when its
 // local VictoriaLogs endpoint or lease becomes unhealthy.
-func runLeaderScheduler(ctx context.Context, leases *kubelease.Manager, health *victoriaLogsHealthProbe, scheduler *archive.Scheduler, metricsAddr string) error {
+func runLeaderScheduler(ctx context.Context, leases *kubelease.Manager, health *victoriaLogsHealthProbe, scheduler *archive.Scheduler, leaseID, metricsAddr string) error {
 	if leases == nil || health == nil || scheduler == nil {
 		return errors.New("archive leader dependencies are required")
+	}
+	if strings.TrimSpace(leaseID) == "" {
+		leaseID = archiveLeaderLeaseID
 	}
 	for ctx.Err() == nil {
 		if !health.Healthy(ctx) {
@@ -72,7 +75,7 @@ func runLeaderScheduler(ctx context.Context, leases *kubelease.Manager, health *
 			continue
 		}
 
-		lease, err := leases.Acquire(ctx, archiveLeaderLeaseID)
+		lease, err := leases.Acquire(ctx, leaseID)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil

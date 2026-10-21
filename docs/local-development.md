@@ -79,22 +79,23 @@ POD_NAMESPACE=default POD_NAME=local-archive \
 rtk go run ./cmd/logvault archive --schedule
 ```
 
-本地示例不打开 leader 选举；多副本部署时设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true`。指标服务通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 开启，只接受调度模式。该 endpoint 无认证，应限制到可信监控网络。可选的失败通知配置为 `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` 和 `LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN`。
+本地示例不打开 leader 选举；多副本部署时设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true`。同一存储的候选 Archive 必须共享 `LOGVAULT_ARCHIVE_LEADER_LEASE_ID`；彼此独立的存储则必须使用不同 ID 和不同 `LOGVAULT_ARCHIVE_REGION`，避免互相阻止调度或覆盖同一分区状态。指标服务通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 开启，只接受调度模式。该 endpoint 无认证，应限制到可信监控网络。可选的失败通知配置为 `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` 和 `LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN`。
 
 ## 5. Kubernetes Archive 容器
 
-把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。所有副本配置相同的 schedule 和 S3 设置，各自注入 `POD_NAME`、`POD_NAMESPACE`。设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true` 后，进程先探测本地 `/metrics`，再竞争 namespaced Lease，获取锁后再次检查本地端点；健康 leader 自己运行 N-1 调度、创建本地快照并上传。Standby 不调度、不创建快照。无需独立 Controller、sidecar 子命令、peer Service 或跨 Pod 快照代理。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
+把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。候选副本若共享同一份存储，必须使用相同 schedule、来源 region 和 leader Lease ID，由一个健康 leader 创建快照并上传。彼此独立的 VictoriaLogs 实例则需要各自唯一的 region 与 `LOGVAULT_ARCHIVE_LEADER_LEASE_ID`，这样每份存储都会独立调度和归档。Chart 中 region 和 leader Lease ID 会自动追加 StatefulSet Pod 名称；`LOGVAULT_SOURCE_INSTANCE` 默认也取 Pod 名。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
 
 Archive 需挂载 VictoriaLogs 实际快照目录，并配置以下主要值：
 
 ```text
 LOGVAULT_ARCHIVE_LEADER_ELECTION=true
+LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<同一存储候选副本共享的 ID>
 LOGVAULT_SNAPSHOT_ROOT=<共享 PVC 内快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
 LOGVAULT_ARCHIVE_START_DATE=<YYYYMMDD>
 LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00
 LOGVAULT_VICTORIALOGS_TIMEZONE=<VictoriaLogs 实际 IANA 时区>
-LOGVAULT_ARCHIVE_REGION=<逻辑归档区域>
+LOGVAULT_ARCHIVE_REGION=<独立存储唯一的逻辑归档区域>
 LOGVAULT_SOURCE_INSTANCE=<稳定的逻辑来源标识>
 LOGVAULT_ARCHIVE_BUCKET=<Object Lock Bucket>
 LOGVAULT_STATE_BUCKET=<独立可变 Bucket>

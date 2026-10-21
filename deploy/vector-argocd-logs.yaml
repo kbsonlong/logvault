@@ -51,19 +51,53 @@ data:
     self_node_name = "${VECTOR_SELF_NODE_NAME}"
     include_paths_glob_patterns = ["/var/log/pods/argocd_*/*/*.log"]
 
-    [sinks.victorialogs]
+    [sinks.victorialogs_0]
     type = "elasticsearch"
     inputs = ["argocd_pod_logs"]
-    endpoints = ["http://logvault-victoria-logs.logvault.svc.cluster.local:9428/insert/elasticsearch/"]
+    endpoints = ["http://logvault-victoria-logs-0.logvault-victoria-logs.logvault.svc.cluster.local:9428/insert/elasticsearch/"]
     mode = "bulk"
     api_version = "v8"
     compression = "gzip"
     healthcheck.enabled = false
-    [sinks.victorialogs.query]
+    [sinks.victorialogs_0.query]
     _msg_field = "message"
     _time_field = "timestamp"
     _stream_fields = "kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name,kubernetes.pod_node_name"
-    [sinks.victorialogs.buffer]
+    [sinks.victorialogs_0.buffer]
+    type = "disk"
+    max_size = 536870912
+    when_full = "block"
+
+    [sinks.victorialogs_1]
+    type = "elasticsearch"
+    inputs = ["argocd_pod_logs"]
+    endpoints = ["http://logvault-victoria-logs-1.logvault-victoria-logs.logvault.svc.cluster.local:9428/insert/elasticsearch/"]
+    mode = "bulk"
+    api_version = "v8"
+    compression = "gzip"
+    healthcheck.enabled = false
+    [sinks.victorialogs_1.query]
+    _msg_field = "message"
+    _time_field = "timestamp"
+    _stream_fields = "kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name,kubernetes.pod_node_name"
+    [sinks.victorialogs_1.buffer]
+    type = "disk"
+    max_size = 536870912
+    when_full = "block"
+
+    [sinks.victorialogs_2]
+    type = "elasticsearch"
+    inputs = ["argocd_pod_logs"]
+    endpoints = ["http://logvault-victoria-logs-2.logvault-victoria-logs.logvault.svc.cluster.local:9428/insert/elasticsearch/"]
+    mode = "bulk"
+    api_version = "v8"
+    compression = "gzip"
+    healthcheck.enabled = false
+    [sinks.victorialogs_2.query]
+    _msg_field = "message"
+    _time_field = "timestamp"
+    _stream_fields = "kubernetes.pod_namespace,kubernetes.pod_name,kubernetes.container_name,kubernetes.pod_node_name"
+    [sinks.victorialogs_2.buffer]
     type = "disk"
     max_size = 536870912
     when_full = "block"

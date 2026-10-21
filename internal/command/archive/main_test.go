@@ -59,8 +59,14 @@ func TestParseConfigArchiveLeaderElection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse leader scheduler config: %v", err)
 	}
-	if !cfg.leaderElection || !cfg.schedule {
+	if !cfg.leaderElection || !cfg.schedule || cfg.leaderLeaseID != archiveLeaderLeaseID {
 		t.Fatalf("unexpected leader scheduler config: %+v", cfg)
+	}
+	env["LOGVAULT_ARCHIVE_LEADER_LEASE_ID"] = "logvault-archive-leader-vlstorage-1"
+	env["LOGVAULT_ARCHIVE_REGION_SUFFIX"] = "vlstorage-1"
+	cfg, err = parseWithEnv(env, "--schedule")
+	if err != nil || cfg.leaderLeaseID != "logvault-archive-leader-vlstorage-1" || cfg.region != "us-east-1-vlstorage-1" {
+		t.Fatalf("parse per-storage archive identity: config=%+v error=%v", cfg, err)
 	}
 
 }

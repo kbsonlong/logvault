@@ -49,6 +49,7 @@ type config struct {
 	retentionDays             int
 	namespace                 string
 	leaseHolder               string
+	leaderLeaseID             string
 	alertWebhook              string
 	alertToken                string
 	metricsAddr               string
@@ -146,7 +147,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 			if err != nil {
 				return errors.New("configure local VictoriaLogs health check")
 			}
-			return runLeaderScheduler(ctx, leases, probe, &scheduler, cfg.metricsAddr)
+			return runLeaderScheduler(ctx, leases, probe, &scheduler, cfg.leaderLeaseID, cfg.metricsAddr)
 		}
 		return runScheduler(ctx, &scheduler, cfg.metricsAddr)
 	}
@@ -294,6 +295,9 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if cfg.region, err = get("LOGVAULT_ARCHIVE_REGION"); err != nil {
 		return config{}, err
 	}
+	if suffix := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_REGION_SUFFIX")); suffix != "" {
+		cfg.region = strings.TrimRight(cfg.region, "-") + "-" + suffix
+	}
 	if cfg.source, err = get("LOGVAULT_SOURCE_INSTANCE"); err != nil {
 		return config{}, err
 	}
@@ -360,6 +364,10 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	if cfg.leaseHolder == "" {
 		return config{}, errors.New("required setting POD_NAME or LOGVAULT_LEASE_HOLDER is missing")
+	}
+	cfg.leaderLeaseID = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_LEADER_LEASE_ID"))
+	if cfg.leaderLeaseID == "" {
+		cfg.leaderLeaseID = archiveLeaderLeaseID
 	}
 	cfg.alertWebhook = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"))
 	cfg.alertToken = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"))

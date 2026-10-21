@@ -43,7 +43,7 @@ func TestLeaderSchedulerReleasesLeaseWhenLocalVictoriaLogsBecomesUnhealthy(t *te
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runLeaderScheduler(ctx, manager, probe, scheduler, "") }()
+	go func() { done <- runLeaderScheduler(ctx, manager, probe, scheduler, archiveLeaderLeaseID, "") }()
 
 	waitUntil(t, 2*time.Second, func() bool {
 		holder, err := manager.Holder(context.Background(), archiveLeaderLeaseID)

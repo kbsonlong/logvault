@@ -1,18 +1,15 @@
 # LogVault local Helm deployment
 
-This chart deploys one VictoriaLogs single-node storage process, the LogVault
-`archive` command as a sidecar in the same Pod, and a single-node MinIO instance
-for local kind development. The archive sidecar shares VictoriaLogs' storage
-volume, checks the local VictoriaLogs HTTP endpoint before trying to acquire a
-Kubernetes Lease, and schedules daily UTC catch-up archives. At `02:00 UTC`, it
-archives through `N-1`; data written later into VictoriaLogs is picked up by the
-next run. The VictoriaLogs timezone and archive partition timezone must match.
-
-VictoriaLogs single-node instances do not replicate data between StatefulSet
-replicas. This chart therefore defaults to one replica. Do not scale it to two
-while retaining one shared Lease: each replica has a different PVC and would
-contain a different archive stream. For a multi-instance VictoriaLogs topology,
-define and archive each storage stream explicitly.
+This chart deploys three independent VictoriaLogs single-node stores, the
+LogVault `archive` command beside each store, and a single-node MinIO instance
+for local kind development. Each VictoriaLogs Pod has its own PVC and its own
+archive region and leader Lease. The headless Service gives each Pod a stable
+DNS name; the Vector example has three independent sinks, one per Pod, so each
+event is written to all three stores. These are three independent stores: data
+is not replicated by VictoriaLogs, and a query to one Pod only sees that Pod's
+data. At `02:00 UTC`, each archive sidecar schedules catch-up through
+`N-1`; data written later into that store is picked up by the next run. The
+VictoriaLogs timezone and archive partition timezone must match.
 
 ## Prerequisites
 
@@ -60,11 +57,12 @@ kubectl -n logvault rollout status statefulset/logvault-victoria-logs --timeout=
 kubectl -n logvault wait --for=condition=complete job -l app.kubernetes.io/component=minio-init --timeout=5m
 ```
 
-Insert one test log event into the `N-1` partition. VictoriaLogs uses `_time`
-to choose the date partition:
+Insert one test log event into the `N-1` partition. Choose an individual Pod;
+the stores do not share data. VictoriaLogs uses `_time` to choose the date
+partition:
 
 ```sh
-kubectl -n logvault port-forward service/logvault-victoria-logs 9428:9428
+kubectl -n logvault port-forward pod/logvault-victoria-logs-0 9428:9428
 ```
 
 In another terminal:
@@ -76,7 +74,9 @@ curl -fsS -X POST 'http://127.0.0.1:9428/insert/jsonline' \
 ```
 
 Use a timestamp on the date selected by `START_DATE` rather than copying the
-example timestamp when running on another day.
+example timestamp when running on another day. Repeat the drill against
+`logvault-victoria-logs-1` and `logvault-victoria-logs-2` to verify each
+independent archive stream.
 
 Enable the archive sidecar and UTC 02:00 schedule:
 
@@ -116,6 +116,7 @@ Important values:
 
 | Value | Meaning |
 | --- | --- |
+| `victoriaLogs.replicas` | Number of independent single-node stores; each has its own PVC and archive region |
 | `archive.startDate` | Required oldest UTC partition to include in catch-up |
 | `archive.scheduleUTC` | Daily schedule in UTC; defaults to `02:00` |
 | `archive.timezone` / `victoriaLogs.timezone` | Must be identical; defaults to `UTC` |

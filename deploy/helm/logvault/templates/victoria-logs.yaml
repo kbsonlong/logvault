@@ -7,7 +7,8 @@ metadata:
     {{- include "logvault.labels" . | nindent 4 }}
     app.kubernetes.io/component: victoria-logs
 spec:
-  type: {{ .Values.victoriaLogs.service.type }}
+  clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: victoria-logs
@@ -129,6 +130,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: LOGVAULT_ARCHIVE_REGION
+              value: {{ .Values.archive.region | quote }}
+            - name: LOGVAULT_ARCHIVE_REGION_SUFFIX
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LOGVAULT_ARCHIVE_LEADER_LEASE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: LOGVAULT_SOURCE_INSTANCE
               {{- if .Values.archive.sourceInstance }}
               value: {{ .Values.archive.sourceInstance | quote }}
