@@ -39,6 +39,28 @@ func TestSchedulerTreatsHealthyPreferredSourceAsSuccessfulSkip(t *testing.T) {
 	}
 }
 
+func TestSchedulerAlertsImmediatelyForReconciliation(t *testing.T) {
+	archiver := &schedulerTestArchiver{errorsByDate: map[string][]error{
+		"20261018": {ErrNeedsReconciliation},
+	}}
+	scheduler := testScheduler(archiver, "20261018", time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC))
+	scheduler.RetryAttempts = 3
+	var failures int
+	scheduler.OnFailure = func(date string, attempts int) {
+		if date != "20261018" || attempts != 1 {
+			t.Fatalf("unexpected reconciliation alert: date=%s attempts=%d", date, attempts)
+		}
+		failures++
+	}
+	scheduler.Sleep = func(context.Context, time.Duration) error { t.Fatal("reconciliation must not retry"); return nil }
+	if err := scheduler.RunOnce(context.Background()); err == nil {
+		t.Fatal("reconciliation state did not fail the sweep")
+	}
+	if !reflect.DeepEqual(archiver.dates, []string{"20261018"}) || failures != 1 {
+		t.Fatalf("reconciliation was retried or not alerted: calls=%v failures=%d", archiver.dates, failures)
+	}
+}
+
 func TestSchedulerRunOnceRetriesWithExponentialBackoff(t *testing.T) {
 	archiver := &schedulerTestArchiver{errorsByDate: map[string][]error{
 		"20261018": {errors.New("temporary"), errors.New("temporary")},

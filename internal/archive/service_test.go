@@ -143,18 +143,39 @@ func TestArchiveReplacementRequiresLateDataProofWithoutMutatingCommit(t *testing
 	if !errors.Is(err, ErrLateDataNotVerified) {
 		t.Fatalf("replacement error = %v, want ErrLateDataNotVerified", err)
 	}
-	if got.CommittedGeneration != before.CommittedGeneration || got.Committed == nil || got.Committed.AttemptID != before.Committed.AttemptID {
+	if got.Status != StatusNeedsReconciliation || got.CommittedGeneration != before.CommittedGeneration || got.Committed == nil || got.Committed.AttemptID != before.Committed.AttemptID {
 		t.Fatalf("rejected replacement did not return the authoritative commit: %+v", got)
 	}
 	after, _, err := states.Load(context.Background(), "us-east-1/20261019")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(after, before) {
-		t.Fatalf("rejected replacement mutated committed state:\nbefore=%+v\nafter=%+v", before, after)
+	if after.Status != StatusNeedsReconciliation || after.CommittedGeneration != before.CommittedGeneration || after.Committed == nil || after.Committed.AttemptID != before.Committed.AttemptID {
+		t.Fatalf("rejected replacement did not persist reconciliation while preserving commit:\nbefore=%+v\nafter=%+v", before, after)
 	}
 	if source.created != 1 || len(objects.values) != 3 {
 		t.Fatalf("rejected replacement created artifacts: snapshots=%d objects=%d", source.created, len(objects.values))
+	}
+}
+
+func TestUnverifiedCompletenessBlocksAutomaticSourceSwitch(t *testing.T) {
+	rootA, rootB := t.TempDir(), t.TempDir()
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	sourceA := &testSnapshotSource{root: rootA}
+	serviceA := testService(rootA, sourceA, states, objects)
+	serviceA.Completeness = unverifiedCompleteness{}
+	state, err := serviceA.Archive(context.Background(), "20261019")
+	if !errors.Is(err, ErrNeedsReconciliation) || state.Status != StatusNeedsReconciliation || state.Committed != nil || sourceA.created != 0 {
+		t.Fatalf("unverified source did not require reconciliation: state=%+v snapshots=%d err=%v", state, sourceA.created, err)
+	}
+
+	sourceB := &testSnapshotSource{root: rootB}
+	serviceB := testService(rootB, sourceB, states, objects)
+	serviceB.Config.SourceInstance = "victoria-logs-b"
+	state, err = serviceB.Archive(context.Background(), "20261019")
+	if !errors.Is(err, ErrNeedsReconciliation) || state.Status != StatusNeedsReconciliation || sourceB.created != 0 {
+		t.Fatalf("source B bypassed reconciliation gate: state=%+v snapshots=%d err=%v", state, sourceB.created, err)
 	}
 }
 
@@ -397,6 +418,12 @@ func testService(root string, source SnapshotSource, states StateStore, objects 
 
 type testCompleteness struct {
 	lateDataRef string
+}
+
+type unverifiedCompleteness struct{}
+
+func (unverifiedCompleteness) Verify(context.Context, string, string) (CompletenessProof, error) {
+	return CompletenessProof{LedgerRef: "ledger://batch/20261019", Verified: false}, nil
 }
 
 func (c testCompleteness) Verify(context.Context, string, string) (CompletenessProof, error) {

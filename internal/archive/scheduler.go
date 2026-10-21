@@ -89,6 +89,12 @@ func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, ErrNeedsReconciliation) {
+			if s.OnFailure != nil {
+				s.OnFailure(partitionDate, attempt)
+			}
+			return err
+		}
 		if attempt == s.RetryAttempts {
 			if s.OnFailure != nil {
 				s.OnFailure(partitionDate, attempt)

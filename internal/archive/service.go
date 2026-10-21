@@ -99,6 +99,9 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return State{}, loadErr
 	}
 	hasExisting := loadErr == nil
+	if hasExisting && existing.Status == StatusNeedsReconciliation {
+		return existing, ErrNeedsReconciliation
+	}
 
 	// A routine retry must not mutate the authoritative committed state just
 	// to discover that this partition is already complete. A pending commit is
@@ -122,10 +125,10 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 				return existing, fmt.Errorf("verify replacement completeness: %w", err)
 			}
 			if !proof.Verified || proof.LedgerRef == "" {
-				return existing, errors.New("completeness verifier returned no verified ledger proof")
+				return s.needsReconciliation(ctx, existing, existingETag, errors.New("completeness verifier returned no verified ledger proof"))
 			}
 			if proof.LateDataRef == "" {
-				return existing, ErrLateDataNotVerified
+				return s.needsReconciliation(ctx, existing, existingETag, ErrLateDataNotVerified)
 			}
 			proofVerified = true
 		}
@@ -148,7 +151,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 			return s.fail(ctx, state, etag, fmt.Errorf("verify source completeness: %w", err))
 		}
 		if !proof.Verified || proof.LedgerRef == "" {
-			return s.fail(ctx, state, etag, errors.New("completeness verifier returned no verified ledger proof"))
+			return s.needsReconciliation(ctx, state, etag, errors.New("completeness verifier returned no verified ledger proof"))
 		}
 	}
 
@@ -716,6 +719,15 @@ func (s *Service) fail(ctx context.Context, state State, etag string, cause erro
 		return state, errors.Join(cause, fmt.Errorf("persist failure state: %w", err))
 	}
 	return state, cause
+}
+
+func (s *Service) needsReconciliation(ctx context.Context, state State, etag string, cause error) (State, error) {
+	state.Status = StatusNeedsReconciliation
+	state.UpdatedAt = s.now()
+	if _, err := s.States.CompareAndSwap(ctx, state, etag); err != nil {
+		return state, errors.Join(ErrNeedsReconciliation, cause, fmt.Errorf("persist reconciliation state: %w", err))
+	}
+	return state, errors.Join(ErrNeedsReconciliation, cause)
 }
 
 func (s *Service) validate(date string) error {

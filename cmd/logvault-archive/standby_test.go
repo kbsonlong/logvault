@@ -85,7 +85,7 @@ func TestStandbyLeaseProceedsWhenPreferredRemainsUnhealthy(t *testing.T) {
 	if err == nil || errors.Is(err, archive.ErrPreferredSourceHealthy) || probeIndex != 2 || leaseManager.lease.releases != 1 {
 		t.Fatalf("unhealthy preferred source did not reach local archive: err=%v probes=%d releases=%d", err, probeIndex, leaseManager.lease.releases)
 	}
-	if verifier.source != "vl-prod-b" || states.state == nil || states.state.Status != archive.StatusFailed || source.created != 0 {
+	if verifier.source != "vl-prod-b" || states.state == nil || states.state.Status != archive.StatusNeedsReconciliation || source.created != 0 {
 		t.Fatalf("local proof did not fail closed: proof source=%q state=%+v snapshots=%d", verifier.source, states.state, source.created)
 	}
 }

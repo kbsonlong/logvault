@@ -92,7 +92,7 @@ func TestPreferredArchiverPropagatesSecondaryProofFailure(t *testing.T) {
 	if err == nil || verifier.source != "vl-prod-b" || secondarySource.created != 0 {
 		t.Fatalf("secondary source without verified proof was not blocked: err=%v proof source=%q snapshots=%d", err, verifier.source, secondarySource.created)
 	}
-	if states.state == nil || states.state.Status != archive.StatusFailed || states.state.Committed != nil {
+	if states.state == nil || states.state.Status != archive.StatusNeedsReconciliation || states.state.Committed != nil {
 		t.Fatalf("failed B proof changed committed archive state: %+v", states.state)
 	}
 }

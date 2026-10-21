@@ -166,7 +166,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 			Archiver: archiver, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
 			RetryAttempts: cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
 			OnFailure: func(partitionDate string, attempts int) {
-				fmt.Fprintf(os.Stderr, "logvault-archive: scheduled partition %s exhausted retries\n", partitionDate)
+				fmt.Fprintf(os.Stderr, "logvault-archive: scheduled partition %s failed after %d attempt(s)\n", partitionDate, attempts)
 				if notifier != nil {
 					if err := notifier.NotifyFailure(ctx, alert.FailureEvent{PartitionDate: partitionDate, Attempts: attempts}); err != nil {
 						fmt.Fprintln(os.Stderr, "logvault-archive: alert webhook notification failed")

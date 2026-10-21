@@ -12,6 +12,7 @@ var (
 	ErrConflict                = errors.New("archive state conflict")
 	ErrAlreadyCommitted        = errors.New("partition already has a committed archive")
 	ErrLateDataNotVerified     = errors.New("replacement requires a ledger proof of late data")
+	ErrNeedsReconciliation     = errors.New("partition requires manual completeness reconciliation")
 	ErrMultipartUploadNotFound = errors.New("multipart upload not found")
 )
 
