@@ -42,8 +42,8 @@ spec:
         - name: archive-controller
           image: REPLACE_WITH_LOGVAULT_IMAGE
           imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/logvault-archive"]
-          args: ["--schedule"]
+          command: ["/usr/local/bin/logvault"]
+          args: ["archive", "--schedule"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

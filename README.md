@@ -12,17 +12,19 @@
 
 ## 代码实现与本地验证
 
-仓库当前提供可组合、可本地验证的归档库、单分区命令和进程内周期调度模式。命令层支持同一进程访问双 PVC 的 A 首选/B 接管，也支持各自挂载本地 PVC 的 A/B 双 Worker 健康门控；当前还没有自定义 Kubernetes Reconciler 或持久化任务队列，也没有经过目标集群验收的完整生产部署。`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消；`cmd/logvault-archive` 组合这些组件。`deploy/archive-controller.yaml` 是远端 Sidecar 模式的双副本 Deployment 示例；`deploy/archive-worker-rbac.yaml` 提供 worker 所需的最小 Lease RBAC 示例。两者都需要按目标集群补齐身份、TLS、网络策略和存储权限并完成验收。
+仓库提供一个 `logvault` 可执行文件，通过 Cobra 子命令运行归档、快照 Sidecar、账本 HTTP 服务和恢复工具。Kubernetes 中仍按职责运行独立进程，例如 Controller 使用 `logvault archive --schedule`，Sidecar 使用 `logvault sidecar`，Ledger 使用 `logvault ledger`；Restore 使用 `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`。旧的 `cmd/logvault-*` 构建入口暂时保留为兼容包装，Docker 镜像只构建和包含统一的 `/usr/local/bin/logvault`。命令实现位于 `internal/command/{archive,sidecar,ledger,restore}`。
 
-`cmd/logvault-ledger` 与 `internal/ledger` 提供独立的 S3 持久化账本 proof 服务：受信 writer 可提交批次收据和目标封账范围，服务仅在序号连续、封账范围内且目标交付均成功时返回 `verified: true`；分区状态通过 S3 ETag 条件更新。读 proof 的 `LOGVAULT_LEDGER_BEARER_TOKEN` 与写入收据/封账的 `LOGVAULT_LEDGER_WRITER_TOKEN` 必须不同。服务校验 writer 请求、序号覆盖和收据摘要字段，但这些信息仍由 writer 声明；当前尚未接入 Vector source/sink ACK 或独立事件采集端，不能据此证明原始事件未丢失、摘要对应真实事件或账本自身不可篡改。`internal/ledgerhttp` 客户端请求 `/v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`，校验响应结构和请求身份绑定；HTTPS 为默认要求，仅允许本机回环地址使用 HTTP。迟到数据补档还必须提供 `late_data_ref`，归档库会检查该引用非空并写入 Manifest，但不会核验其目标内容。
+命令层支持同一进程访问双 PVC 的 A 首选/B 接管，也支持各自挂载本地 PVC 的 A/B 双 Worker 健康门控；当前还没有自定义 Kubernetes Reconciler 或持久化任务队列，也没有经过目标集群验收的完整生产部署。`internal/archive` 提供归档状态机、完整性验证接口、清单、提交流程和 UTC 分区扫描调度器；`internal/s3store` 提供带 Object Lock 的对象写入、S3 条件状态更新、可恢复 multipart 和单实例上传限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供按分区互斥、续约和丢锁取消。`deploy/archive-controller.yaml` 是远端 Sidecar 模式的双副本 Deployment 示例；`deploy/archive-worker-rbac.yaml` 提供 worker 所需的最小 Lease RBAC 示例。两者都需要按目标集群补齐身份、TLS、网络策略和存储权限并完成验收。
 
-`cmd/logvault-archive --partition YYYYMMDD` 是一次性、fail-closed 的 in-cluster 入口；`--schedule` 可在 VictoriaLogs worker 进程内按 UTC 时间扫描配置起始日期至满足“分区结束后 48 小时”的候选分区，启动时先补扫，并对失败分区退避重试。调度参数和可选告警配置见本地开发说明。该调度器每日从起始日期重新扫描，依赖归档状态幂等跳过已提交分区；耗尽重试时写入 stderr，并可向配置的 webhook 发送不含原始错误或凭据的固定事件。命令要求 Kubernetes Lease、VictoriaLogs 快照目录、归档与状态 S3 Bucket、账本 proof API 及相关凭据均已配置；当前 RBAC 文件只示范 Lease 权限，不是完整的生产 Deployment、ServiceAccount 身份配置或对象存储策略。
+`logvault ledger` 与 `internal/ledger` 提供独立的 S3 持久化账本 proof HTTP 服务，当前有三类接口：`GET /v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof` 用只读 token 查询完整性 proof；`POST /v1/receipts` 用 writer token 写入一个批次的 ID、连续序号范围、payload SHA-256 和各目标交付状态；`POST /v1/partitions/{YYYYMMDD}/targets/{target}/seal` 用 writer token 封存该目标应覆盖的序号边界，`sealed_by` 由服务端的 writer ID 指定。服务拒绝重叠序号区间和内容不一致的重复 batch ID，通过 S3 ETag 条件更新解决并发写入；proof 只有在存在 seal 且范围内的序号连续、对应目标交付均为成功时才返回 `verified: true`。读 proof 的 `LOGVAULT_LEDGER_BEARER_TOKEN` 与写入收据/封账的 `LOGVAULT_LEDGER_WRITER_TOKEN` 必须不同。它不接收或存储原始日志，也不会独立核验 writer 提交的摘要、序号和交付结果；当前尚未接入 Vector source/sink ACK 或独立事件采集端，因此 `verified` 表示账本记录自洽，不等于原始事件已被独立证明无丢失或账本不可篡改。`internal/ledgerhttp` 客户端请求 proof 时校验响应结构和请求身份绑定；HTTPS 为默认要求，仅允许本机回环地址使用 HTTP。迟到数据补档还必须提供 `late_data_ref`，归档库会检查该引用非空并写入 Manifest，但不会核验其目标内容。
+
+`logvault archive --partition YYYYMMDD` 是一次性、fail-closed 的 in-cluster 入口；`logvault archive --schedule` 可在 VictoriaLogs worker 进程内按 UTC 时间扫描配置起始日期至满足“分区结束后 48 小时”的候选分区，启动时先补扫，并对失败分区退避重试。调度参数和可选告警配置见本地开发说明。该调度器每日从起始日期重新扫描，依赖归档状态幂等跳过已提交分区；耗尽重试时写入 stderr，并可向配置的 webhook 发送不含原始错误或凭据的固定事件。命令要求 Kubernetes Lease、VictoriaLogs 快照目录、归档与状态 S3 Bucket、账本 proof API 及相关凭据均已配置；当前 RBAC 文件只示范 Lease 权限，不是完整的生产 Deployment、ServiceAccount 身份配置或对象存储策略。
 
 当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
 快照文件通过 multipart 分片上传，分区状态持久化 Upload ID 和分片进度。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率；`LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` 限制一次归档任务中的快照读取、源文件哈希、multipart 分片校验/上传读取和 S3 对象复核读取，设为 `0` 表示不限速。两项限速都只在当前进程/任务内生效，不提供跨多副本的全局带宽配额。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
 
-`archive.DownloadCommittedArchive` 和 `cmd/logvault-restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
+`archive.DownloadCommittedArchive` 和 `logvault restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
 
 双 Worker 模式下，A Worker 使用 A 自己的 source ID 和 PVC；B Worker 使用 B 自己的 source ID 和 PVC，并设置 `LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL` 指向 A 的 VictoriaLogs 服务地址。B 会在每个分区归档前及获取分区 Lease 后检查 A 的 `/metrics`；A 可达时 B 正常跳过，不重试、不发失败告警；只有探测失败时 B 才从本地快照根目录执行归档，且必须以 B 的 source ID 通过账本 proof。两个 Worker 必须针对相同 Region/分区身份使用同一 Kubernetes namespace、Lease 名称、状态 Bucket、归档 Bucket 和账本视图，同时配置不同的 Lease holder 身份，并各自获得只访问本地 PVC 所需的权限。租约后的健康检查能避免 B 等待 Lease 期间 A 恢复造成的立即切源，但健康判断仍是时间点检查；`/metrics` 可达只代表端点健康，不代表 A 的归档、完整性校验或账本提交一定成功，因此这不是“主端无法提交时自动接管”的原子协调协议。该模式消除了同进程挂载两份 PVC 的要求，但仍不能替代生产 Controller、Pod 部署、故障恢复策略和长周期验收。
 
@@ -138,7 +140,7 @@ StatefulSet Pod
 
 Sidecar 通过 VictoriaLogs 官方分区快照 API 创建快照，并从共享 PVC 提供受认证的文件清单和 Range 读取接口。Controller 使用该接口读取、校验并上传文件到 S3，因此不需要挂载 VictoriaLogs PVC；Lease、归档状态和对象存储权限留在 Controller。Sidecar API 支持创建/列出/删除快照、列出快照文件及按 Range 读取文件，所有路由均要求 Bearer Token，文件路径限制在快照根目录内。非 loopback 监听必须启用 TLS。
 
-当前仓库已提供 `logvault-sidecar` 服务和 Controller 远端 Sidecar 客户端，可用 `LOGVAULT_SIDECAR_API_URL` 与 `LOGVAULT_SIDECAR_BEARER_TOKEN` 启用；此模式下 Controller 不配置快照根目录或 VictoriaLogs 管理密钥。生产部署仍需由平台为 API 配置 TLS、Secret、网络策略和最小权限，并验证 Sidecar/Controller 的 Pod 生命周期及 PVC 故障恢复。
+当前仓库已提供 `logvault sidecar` 服务和 Controller 远端 Sidecar 客户端，可用 `LOGVAULT_SIDECAR_API_URL` 与 `LOGVAULT_SIDECAR_BEARER_TOKEN` 启用；此模式下 Controller 不配置快照根目录或 VictoriaLogs 管理密钥。生产部署仍需由平台为 API 配置 TLS、Secret、网络策略和最小权限，并验证 Sidecar/Controller 的 Pod 生命周期及 PVC 故障恢复。
 
 ### 4.2 约束
 
@@ -481,7 +483,7 @@ Sidecar 仅负责调用 VictoriaLogs 快照管理接口、读取本地快照并�
 | 采集批次账本差异 | 任意无法解释的批次或来源缺口 |
 | 恢复演练与 RTO | 未按周期完成或实测超过批准的 RTO |
 
-当前 `cmd/logvault-archive --schedule` 可通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 可选暴露调度器指标：归档尝试成功/失败/跳过计数、最近成功与失败时间、活动分区日期。指标只保存在进程内，进程重启后计数重置；该端点不替代表中的告警规则，也未提供 Vector、PVC、Lease 时长或账本差异的采集器。指标监听默认关闭，接入时应限制为可信监控端点可达。
+当前 `logvault archive --schedule` 可通过 `LOGVAULT_ARCHIVE_METRICS_ADDR` 可选暴露调度器指标：归档尝试成功/失败/跳过计数、最近成功与失败时间、活动分区日期。指标只保存在进程内，进程重启后计数重置；该端点不替代表中的告警规则，也未提供 Vector、PVC、Lease 时长或账本差异的采集器。指标监听默认关闭，接入时应限制为可信监控端点可达。
 
 对于 PCI 审计，归档失败必须产生告警、保留任务状态并启动恢复流程，不能只在 CronJob 日志中记录一条错误。
 
