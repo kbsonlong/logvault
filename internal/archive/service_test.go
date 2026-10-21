@@ -58,6 +58,34 @@ func TestArchiveCommitsVerifiedSnapshotAndCleansIt(t *testing.T) {
 	}
 }
 
+func TestCommittedSnapshotCleanupFailureRemainsRetryable(t *testing.T) {
+	root := t.TempDir()
+	cleanupFailure := errors.New("injected snapshot cleanup failure")
+	source := &testSnapshotSource{root: root, deleteErr: cleanupFailure}
+	states := newTestStateStore()
+	service := testService(root, source, states, newTestObjectStore())
+
+	first, err := service.Archive(context.Background(), "20261019")
+	if !errors.Is(err, cleanupFailure) || first.Status != StatusCommitted || first.Committed == nil || first.CleanupStatus != CleanupFailed || len(first.SnapshotPaths) != 1 {
+		t.Fatalf("committed cleanup failure was not reported and retained: state=%+v err=%v", first, err)
+	}
+
+	second, err := service.Archive(context.Background(), "20261019")
+	if !errors.Is(err, cleanupFailure) || errors.Is(err, ErrAlreadyCommitted) || second.CleanupStatus != CleanupFailed || len(second.SnapshotPaths) != 1 {
+		t.Fatalf("retry swallowed persistent cleanup failure: state=%+v err=%v", second, err)
+	}
+
+	source.deleteErr = nil
+	third, err := service.Archive(context.Background(), "20261019")
+	if !errors.Is(err, ErrAlreadyCommitted) || third.CleanupStatus != CleanupSucceeded || len(third.SnapshotPaths) != 0 {
+		t.Fatalf("retry did not finish cleanup before idempotent skip: state=%+v err=%v", third, err)
+	}
+	stored, _, err := states.Load(context.Background(), "us-east-1/20261019")
+	if err != nil || stored.CleanupStatus != CleanupSucceeded || len(stored.SnapshotPaths) != 0 || !source.deleted {
+		t.Fatalf("successful cleanup was not durably recorded: state=%+v deleted=%t err=%v", stored, source.deleted, err)
+	}
+}
+
 func TestArchiveRejectsNegativeLocalReadRate(t *testing.T) {
 	root := t.TempDir()
 	service := testService(root, &testSnapshotSource{root: root}, newTestStateStore(), newTestObjectStore())
@@ -390,11 +418,12 @@ func (testLease) Identity() string              { return "test" }
 func (testLease) FenceToken() int64             { return 1 }
 
 type testSnapshotSource struct {
-	root     string
-	created  int
-	deleted  bool
-	content  []byte
-	onCreate func()
+	root      string
+	created   int
+	deleted   bool
+	deleteErr error
+	content   []byte
+	onCreate  func()
 }
 
 func (s *testSnapshotSource) CreateSnapshot(context.Context, string) ([]string, error) {
@@ -419,6 +448,9 @@ func (s *testSnapshotSource) CreateSnapshot(context.Context, string) ([]string, 
 func (s *testSnapshotSource) ListSnapshots(context.Context) ([]string, error) { return nil, nil }
 
 func (s *testSnapshotSource) DeleteSnapshot(_ context.Context, path string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
 	s.deleted = true
 	return os.RemoveAll(path)
 }

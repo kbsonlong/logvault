@@ -108,7 +108,11 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	if hasExisting {
 		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil && !s.Config.AllowReplacement {
 			if existing.ActiveSourceInstance == s.Config.SourceInstance && len(existing.SnapshotPaths) > 0 {
-				_, _ = s.cleanupSnapshots(ctx, existing)
+				cleaned, cleanupErr := s.cleanupSnapshots(ctx, existing)
+				if cleanupErr != nil {
+					return cleaned, fmt.Errorf("cleanup committed snapshot: %w", cleanupErr)
+				}
+				existing = cleaned
 			}
 			return existing, ErrAlreadyCommitted
 		}
