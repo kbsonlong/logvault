@@ -80,6 +80,18 @@ func TestParseConfigAcceptsStandardAWSRegionWithoutStaticCredentials(t *testing.
 	}
 }
 
+func TestParseConfigAllowsNoKMSKeyForS3CompatibleLocalStores(t *testing.T) {
+	values := testEnv()
+	delete(values, "LOGVAULT_S3_KMS_KEY_ID")
+	cfg, err := parseWithEnv(values, "--partition", "20240229")
+	if err != nil {
+		t.Fatalf("parse local S3 config without KMS: %v", err)
+	}
+	if cfg.kmsKeyID != "" {
+		t.Fatalf("KMS key should be empty for local S3-compatible storage, got %q", cfg.kmsKeyID)
+	}
+}
+
 func TestParseConfigRejectsUnsafeOrIncompleteSettings(t *testing.T) {
 	cases := []struct {
 		name   string

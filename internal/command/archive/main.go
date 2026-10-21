@@ -326,10 +326,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if (cfg.accessKey == "") != (cfg.secretKey == "") {
 		return config{}, errors.New("S3 access key and secret key must be set together")
 	}
-	cfg.kmsKeyID, err = get("LOGVAULT_S3_KMS_KEY_ID")
-	if err != nil {
-		return config{}, err
-	}
+	cfg.kmsKeyID = strings.TrimSpace(getenv("LOGVAULT_S3_KMS_KEY_ID"))
 	if raw := strings.TrimSpace(getenv("LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND")); raw != "" {
 		cfg.uploadRate, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || cfg.uploadRate <= 0 {
