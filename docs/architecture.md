@@ -8,7 +8,7 @@ LogVault 的目标是把 VictoriaLogs 的日期分区快照归档到 S3，并支
 
 仓库只构建一个 `logvault` 二进制，通过子命令选择一个进程角色。部署时通常仍会运行多个独立进程：Controller、VictoriaLogs Pod 内的 Sidecar 和 Ledger 服务各自使用同一镜像的不同子命令。单一二进制不代表这些角色共享进程、权限或生命周期。
 
-当前尚未实现的关键集成边界是：可信 Vector `file` source/sink 采集器到 Ledger 的 receipt 写入适配器。`deploy/vector-file-source.toml` 是 Vector 0.39.0 双写和 file-source ACK 设置样例，并不把 ACK 自动写入 Ledger。Ledger 中的 writer 身份和投递结果仍由调用方声明。因此，当前 `verified` 只表示账本内收据、封账范围和投递声明满足内部规则，不是原始日志端到端无丢失证明。
+当前尚未实现的是可信 receipt 生成端。Vector 不需要把日志发给 LogVault：Vector 仍将日志写入两个 VictoriaLogs；如果需要用 Ledger 证明采集覆盖，某个能观察 source 批次和 sink 投递结果的可信组件才需要向 Ledger 提交少量元数据（批次 ID、序号范围、摘要、目标 ACK），而不是原始日志。这个组件可以是 Vector 内的扩展，也可以是与 Vector 投递链路协同的独立适配器，具体边界尚待设计。`deploy/vector-file-source.toml` 只是 Vector 0.39.0 双写和 file-source ACK 设置样例，不会自动把 ACK 写入 Ledger。当前 Ledger writer 仍由调用方声明投递结果，因此 `verified` 只表示账本内收据、封账范围和投递声明满足规则，不是原始日志端到端无丢失证明。
 
 ## 2. 总体架构
 
@@ -16,6 +16,9 @@ LogVault 的目标是把 VictoriaLogs 的日期分区快照归档到 S3，并支
 flowchart LR
     V[Vector file source\n持久化 checkpoint / 双 sink] --> A[VictoriaLogs A\n独立 PVC]
     V --> B[VictoriaLogs B\n独立 PVC]
+    E[可信 receipt 生成端\n未来组件 / 可选适配器]
+    A -. 投递结果 .-> E
+    B -. 投递结果 .-> E
 
     subgraph LP[LogVault 进程 / 统一 logvault 二进制]
       C[archive 子命令\n归档状态机与调度]
@@ -29,6 +32,7 @@ flowchart LR
     C -->|Bearer + HTTPS / Range| S
     C -->|按分区获取与续约| K[Kubernetes Lease]
     C -->|读取 proof| L
+    E -. 仅收据元数据 .-> L
     L -->|ETag CAS| M[(可变 Ledger 状态 Bucket)]
     C -->|ETag CAS| Q[(可变 Archive 状态 Bucket)]
     C -->|不可变版本 / Object Lock| O[(归档 S3 Bucket)]
@@ -50,7 +54,7 @@ flowchart LR
 | Archive state adapter | `internal/archive/s3_adapters.go` | 把归档 state 通过独立可变 Bucket 的 ETag 条件写入实现 CAS | 跨对象事务 |
 | Lease manager | `internal/kubelease` | 每个 `region/date` 获取、续约、释放 Kubernetes Lease；租约丢失时取消任务 | 持久化提交决定或 S3 事务 |
 | Ledger service | `internal/command/ledger`、`internal/ledger` | 认证收据、封账和 proof API；用 S3 ETag CAS 持久化每日期状态 | 接收原始日志、判断 writer 声明是否真实 |
-| Ledger client | `internal/ledgerhttp` | Archive 读取 proof，以及可信 writer 写 receipt/seal 的 HTTP 客户端 | Vector sink/source ACK hook |
+| Ledger client | `internal/ledgerhttp` | Archive 读取 proof；提供可信 receipt 生成端写 receipt/seal 的 HTTP 客户端 | 观察 Vector ACK 或生成 receipt 的适配器 |
 | Restore command | `internal/command/restore`、`internal/archive/restore.go` | 定位权威 generation、验证对象版本与校验和、写入新的隔离目录 | 覆盖在线 VictoriaLogs 数据目录或启动恢复实例 |
 | Alert webhook | `internal/alert` | 重试耗尽时发送经过字段限制的告警事件 | 通用错误转发或原始日志传输 |
 
@@ -82,7 +86,7 @@ sequenceDiagram
     participant W as Archive Worker
     participant K as Kubernetes Lease
     participant S as State Bucket
-    participant V as Sidecar / VictoriaLogs
+    participant V as "Sidecar / VictoriaLogs"
     participant L as Ledger proof API
     participant A as Archive S3 Bucket
 
@@ -91,7 +95,7 @@ sequenceDiagram
     W->>S: Load state and ETag
     W->>L: Verify(region date, source instance)
     L-->>W: proof + ledger reference
-    W->>V: Create snapshot; list files
+    W->>V: Create snapshot And list files ;
     W->>S: CAS SNAPSHOTTED / UPLOADING + checkpoints
     loop Each snapshot file
       W->>V: Read file using bounded ranges
@@ -151,7 +155,7 @@ Ledger 为每个日期保存 receipts 与 target seals，底层使用单独的�
 
 相同 batch ID 的相同 receipt 可幂等重试；同 ID 不同内容、重叠序号区间、无效摘要或 seal 边界倒退会被拒绝。晚到 receipt 会由 Ledger 标记为相关 target 的 late data，并在 proof 中返回引用，以便归档替换流程识别。
 
-账本并不存储或观察原始日志。HTTP 身份认证只确认请求持有某个 token；它不能证明该 writer 真的观察了 Vector sink ACK、receipt 摘要对应真实事件或 source 序号没有跳过。因此生产接入必须实现可信 writer 适配器，将 receipts 绑定到 Vector `file` source checkpoint、批次内容摘要、双 sink ACK、重试和 replay，并验证进程崩溃时的写入顺序。现有 `internal/ledgerhttp.Writer` 只是客户端库，不是该采集适配器。
+账本不存储原始日志，也不会主动连接 Vector。HTTP 身份认证只确认请求持有某个 token；它不能证明 writer 真的观察了 sink ACK、receipt 摘要对应真实事件或 source 序号没有跳过。如果“归档前必须证明采集完整”是产品要求，就需要在能观察这些事实的可信边界生成 receipt，并调用 Ledger API；它可以是 Vector 扩展，也可以是协同适配器，不要求 Vector 核心直接请求 LogVault。现有 `internal/ledgerhttp.Writer` 只是 HTTP 客户端，不会观察 source/sink 状态或生成 receipt。若需求只包含“归档对象与快照文件校验”，则不需要 Vector→Ledger receipt 链路，但当前 Archive 服务仍强制查询 proof，需要先调整该依赖和产品保证。
 
 ## 8. 失败、重试与恢复语义
 
