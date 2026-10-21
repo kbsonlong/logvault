@@ -1,0 +1,87 @@
+nameOverride: ""
+fullnameOverride: ""
+
+victoriaLogs:
+  enabled: true
+  image: victoriametrics/victoria-logs:v1.53.0
+  # VictoriaLogs single-node has local storage, not replicated storage. Keep
+  # one instance per independent archive stream; do not scale this StatefulSet
+  # as a way to obtain HA.
+  replicas: 1
+  retentionPeriod: 93d
+  timezone: UTC
+  service:
+    type: ClusterIP
+    port: 9428
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+archive:
+  enabled: true
+  image: logvault:kind
+  imagePullPolicy: IfNotPresent
+  # Set explicitly at install time to the oldest partition to archive (UTC).
+  startDate: ""
+  scheduleUTC: "02:00"
+  timezone: UTC
+  region: kind-local
+  sourceInstance: ""
+  retentionDays: 366
+  leaderElection: true
+  metricsAddress: "0.0.0.0:9464"
+  metricsService:
+    enabled: true
+    type: ClusterIP
+  localReadBytesPerSecond: 0
+  s3UploadBytesPerSecond: 0
+  snapshotRoot: /storage
+  victoriaLogsURL: http://127.0.0.1:9428
+  waitForS3: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  s3:
+    region: us-east-1
+    endpoint: ""
+    archiveBucket: logvault-archive-local
+    stateBucket: logvault-state-local
+    kmsKeyID: ""
+    accessKey: logvault-local
+    secretKey: logvault-local-secret
+    existingSecret: ""
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
+
+minio:
+  enabled: true
+  image: dappros/minio:RELEASE.2025-09-07T16-13-09Z
+  mcImage: netiedge/minio-mc:RELEASE.2025-01-17T23-25-50Z
+  rootUser: localminioadmin
+  rootPassword: localminioadminSecret
+  existingRootSecret: ""
+  rootUserKey: root-user
+  rootPasswordKey: root-pw
+  persistence:
+    size: 10Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+

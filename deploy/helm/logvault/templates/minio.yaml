@@ -1,0 +1,158 @@
+{{- if .Values.minio.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "logvault.fullname" . }}-minio
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: minio
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: minio
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3
+    - name: console
+      port: 9001
+      targetPort: console
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "logvault.fullname" . }}-minio
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: minio
+spec:
+  serviceName: {{ include "logvault.fullname" . }}-minio
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: minio
+  template:
+    metadata:
+      labels:
+        {{- include "logvault.labels" . | nindent 8 }}
+        app.kubernetes.io/component: minio
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: minio
+          image: {{ .Values.minio.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: ["server", "/data", "--console-address", ":9001"]
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-minio-root" (include "logvault.fullname" .)) .Values.minio.existingRootSecret }}
+                  key: {{ .Values.minio.rootUserKey }}
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-minio-root" (include "logvault.fullname" .)) .Values.minio.existingRootSecret }}
+                  key: {{ .Values.minio.rootPasswordKey }}
+          ports:
+            - name: s3
+              containerPort: 9000
+            - name: console
+              containerPort: 9001
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: s3
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: s3
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.minio.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.minio.persistence.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.minio.persistence.size | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "logvault.fullname" . }}-minio-init
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+data:
+  minio-init.sh: |
+{{ .Files.Get "files/minio-init.sh" | indent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "logvault.fullname" . }}-minio-init-{{ printf "%s-%s-%s-%s" .Values.archive.s3.archiveBucket .Values.archive.s3.stateBucket (.Values.archive.retentionDays | toString) (.Files.Get "files/minio-init.sh") | sha256sum | trunc 8 }}
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: minio-init
+spec:
+  backoffLimit: 5
+  template:
+    metadata:
+      labels:
+        {{- include "logvault.labels" . | nindent 8 }}
+        app.kubernetes.io/component: minio-init
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: minio-init
+          image: {{ .Values.minio.mcImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/minio-init.sh"]
+          env:
+            - name: MINIO_ENDPOINT
+              value: http://{{ include "logvault.fullname" . }}-minio:9000
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-minio-root" (include "logvault.fullname" .)) .Values.minio.existingRootSecret }}
+                  key: {{ .Values.minio.rootUserKey }}
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-minio-root" (include "logvault.fullname" .)) .Values.minio.existingRootSecret }}
+                  key: {{ .Values.minio.rootPasswordKey }}
+            - name: LOGVAULT_BUCKET
+              value: {{ .Values.archive.s3.archiveBucket | quote }}
+            - name: LOGVAULT_STATE_BUCKET
+              value: {{ .Values.archive.s3.stateBucket | quote }}
+            - name: LOGVAULT_ACCESS_KEY
+              value: {{ .Values.archive.s3.accessKey | quote }}
+            - name: LOGVAULT_SECRET_KEY
+              value: {{ .Values.archive.s3.secretKey | quote }}
+            - name: LOGVAULT_RETENTION_DAYS
+              value: {{ .Values.archive.retentionDays | quote }}
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: {{ include "logvault.fullname" . }}-minio-init
+            defaultMode: 0555
+{{- end }}
+

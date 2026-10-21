@@ -1,0 +1,7 @@
+apiVersion: v2
+name: logvault
+description: VictoriaLogs with an in-Pod LogVault archive worker and local MinIO for kind development
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.25.0-0"

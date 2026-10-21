@@ -1,0 +1,173 @@
+{{- if .Values.victoriaLogs.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "logvault.fullname" . }}-victoria-logs
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: victoria-logs
+spec:
+  type: {{ .Values.victoriaLogs.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: victoria-logs
+  ports:
+    - name: http
+      port: {{ .Values.victoriaLogs.service.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "logvault.fullname" . }}-victoria-logs
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: victoria-logs
+spec:
+  serviceName: {{ include "logvault.fullname" . }}-victoria-logs
+  replicas: {{ .Values.victoriaLogs.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: victoria-logs
+  template:
+    metadata:
+      labels:
+        {{- include "logvault.labels" . | nindent 8 }}
+        app.kubernetes.io/component: victoria-logs
+      {{- if .Values.archive.enabled }}
+      annotations:
+        checksum/archive-config: {{ include (print $.Template.BasePath "/archive-config.yaml") . | sha256sum }}
+      {{- end }}
+    spec:
+      {{- if .Values.archive.enabled }}
+      serviceAccountName: {{ include "logvault.fullname" . }}-archive
+      {{- end }}
+      automountServiceAccountToken: {{ .Values.archive.enabled }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 2000
+      {{- if and .Values.archive.enabled .Values.archive.waitForS3 }}
+      initContainers:
+        - name: wait-for-s3-buckets
+          image: {{ .Values.minio.mcImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              mc --config-dir /tmp/logvault-mc alias set local "$S3_ENDPOINT" "$S3_ACCESS_KEY" "$S3_SECRET_KEY" >/dev/null
+              until mc --config-dir /tmp/logvault-mc ls "local/$ARCHIVE_BUCKET" >/dev/null 2>&1 && mc --config-dir /tmp/logvault-mc ls "local/$STATE_BUCKET" >/dev/null 2>&1; do
+                echo "waiting for LogVault S3 buckets"
+                sleep 2
+              done
+          env:
+            - name: S3_ENDPOINT
+              value: {{ include "logvault.s3Endpoint" . | quote }}
+            - name: ARCHIVE_BUCKET
+              value: {{ .Values.archive.s3.archiveBucket | quote }}
+            - name: STATE_BUCKET
+              value: {{ .Values.archive.s3.stateBucket | quote }}
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-s3" (include "logvault.fullname" .)) .Values.archive.s3.existingSecret }}
+                  key: {{ .Values.archive.s3.accessKeyKey }}
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-s3" (include "logvault.fullname" .)) .Values.archive.s3.existingSecret }}
+                  key: {{ .Values.archive.s3.secretKeyKey }}
+      {{- end }}
+      containers:
+        - name: victoria-logs
+          image: {{ .Values.victoriaLogs.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - -storageDataPath=/storage
+            - -retentionPeriod={{ .Values.victoriaLogs.retentionPeriod }}
+            - -httpListenAddr=:{{ .Values.victoriaLogs.service.port }}
+            - -loggerFormat=json
+          env:
+            - name: TZ
+              value: {{ .Values.victoriaLogs.timezone | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.victoriaLogs.service.port }}
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.victoriaLogs.resources | nindent 12 }}
+          volumeMounts:
+            - name: storage
+              mountPath: /storage
+        {{- if .Values.archive.enabled }}
+        - name: logvault-archive
+          image: {{ .Values.archive.image | quote }}
+          imagePullPolicy: {{ .Values.archive.imagePullPolicy }}
+          args: ["archive", "--schedule"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "logvault.fullname" . }}-archive-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LOGVAULT_SOURCE_INSTANCE
+              {{- if .Values.archive.sourceInstance }}
+              value: {{ .Values.archive.sourceInstance | quote }}
+              {{- else }}
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+              {{- end }}
+            - name: LOGVAULT_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-s3" (include "logvault.fullname" .)) .Values.archive.s3.existingSecret }}
+                  key: {{ .Values.archive.s3.accessKeyKey }}
+            - name: LOGVAULT_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-s3" (include "logvault.fullname" .)) .Values.archive.s3.existingSecret }}
+                  key: {{ .Values.archive.s3.secretKeyKey }}
+            - name: TZ
+              value: {{ .Values.archive.timezone | quote }}
+          ports:
+            - name: archive-metrics
+              containerPort: 9464
+          resources:
+            {{- toYaml .Values.archive.resources | nindent 12 }}
+          volumeMounts:
+            - name: storage
+              mountPath: {{ .Values.archive.snapshotRoot | quote }}
+        {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: storage
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.victoriaLogs.persistence.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.victoriaLogs.persistence.size | quote }}
+{{- end }}
+

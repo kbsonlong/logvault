@@ -1,0 +1,39 @@
+{{- if .Values.archive.enabled }}
+{{- if ne .Values.archive.timezone .Values.victoriaLogs.timezone }}
+{{- fail "archive.timezone must match victoriaLogs.timezone" }}
+{{- end }}
+{{- if not (regexMatch "^[0-9]{8}$" .Values.archive.startDate) }}
+{{- fail "archive.startDate must use YYYYMMDD" }}
+{{- end }}
+{{- if not (regexMatch "^([01][0-9]|2[0-3]):[0-5][0-9]$" .Values.archive.scheduleUTC) }}
+{{- fail "archive.scheduleUTC must use 24-hour HH:MM UTC" }}
+{{- end }}
+{{- if eq .Values.archive.s3.archiveBucket .Values.archive.s3.stateBucket }}
+{{- fail "archive.s3.archiveBucket and archive.s3.stateBucket must be different" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "logvault.fullname" . }}-archive-config
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+data:
+  LOGVAULT_ARCHIVE_REGION: {{ .Values.archive.region | quote }}
+  LOGVAULT_SNAPSHOT_ROOT: {{ .Values.archive.snapshotRoot | quote }}
+  LOGVAULT_VICTORIALOGS_URL: {{ .Values.archive.victoriaLogsURL | quote }}
+  LOGVAULT_ARCHIVE_START_DATE: {{ required "archive.startDate must be set as YYYYMMDD" .Values.archive.startDate | quote }}
+  LOGVAULT_ARCHIVE_SCHEDULE_UTC: {{ .Values.archive.scheduleUTC | quote }}
+  LOGVAULT_VICTORIALOGS_TIMEZONE: {{ .Values.archive.timezone | quote }}
+  LOGVAULT_ARCHIVE_LEADER_ELECTION: {{ .Values.archive.leaderElection | quote }}
+  LOGVAULT_ARCHIVE_METRICS_ADDR: {{ .Values.archive.metricsAddress | quote }}
+  LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND: {{ .Values.archive.localReadBytesPerSecond | quote }}
+  LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND: {{ if gt (int .Values.archive.s3UploadBytesPerSecond) 0 }}{{ .Values.archive.s3UploadBytesPerSecond | quote }}{{ else }}""{{ end }}
+  LOGVAULT_ARCHIVE_BUCKET: {{ .Values.archive.s3.archiveBucket | quote }}
+  LOGVAULT_STATE_BUCKET: {{ .Values.archive.s3.stateBucket | quote }}
+  LOGVAULT_S3_REGION: {{ .Values.archive.s3.region | quote }}
+  LOGVAULT_S3_ENDPOINT: {{ include "logvault.s3Endpoint" . | quote }}
+  LOGVAULT_S3_KMS_KEY_ID: {{ .Values.archive.s3.kmsKeyID | quote }}
+  LOGVAULT_RETENTION_DAYS: {{ .Values.archive.retentionDays | quote }}
+  POD_NAMESPACE: {{ .Release.Namespace | quote }}
+{{- end }}
+

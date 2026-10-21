@@ -1,0 +1,18 @@
+{{- if and .Values.archive.enabled .Values.archive.metricsService.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "logvault.fullname" . }}-archive-metrics
+  labels:
+    {{- include "logvault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: archive
+spec:
+  type: {{ .Values.archive.metricsService.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: victoria-logs
+  ports:
+    - name: metrics
+      port: 9464
+      targetPort: archive-metrics
+{{- end }}
