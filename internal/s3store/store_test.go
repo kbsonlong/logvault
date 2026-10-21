@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -19,6 +21,7 @@ type fakeAPI struct {
 	putInput             *s3.PutObjectInput
 	putOutput            *s3.PutObjectOutput
 	putErr               error
+	putUploadBody        io.Reader
 	headInput            *s3.HeadObjectInput
 	headOut              *s3.HeadObjectOutput
 	getInput             *s3.GetObjectInput
@@ -27,6 +30,7 @@ type fakeAPI struct {
 	createMultipartOut   *s3.CreateMultipartUploadOutput
 	uploadPartInput      *s3.UploadPartInput
 	uploadPartOut        *s3.UploadPartOutput
+	uploadPartBody       io.Reader
 	listPartsInput       *s3.ListPartsInput
 	listPartsOut         *s3.ListPartsOutput
 	completeInput        *s3.CompleteMultipartUploadInput
@@ -37,6 +41,7 @@ type fakeAPI struct {
 
 func (f *fakeAPI) PutObject(_ context.Context, input *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	f.putInput = input
+	f.putUploadBody = input.Body
 	var body []byte
 	if f.putErr == nil && input.Body != nil {
 		var err error
@@ -81,6 +86,7 @@ func (f *fakeAPI) CreateMultipartUpload(_ context.Context, input *s3.CreateMulti
 
 func (f *fakeAPI) UploadPart(_ context.Context, input *s3.UploadPartInput, _ ...func(*s3.Options)) (*s3.UploadPartOutput, error) {
 	f.uploadPartInput = input
+	f.uploadPartBody = input.Body
 	data, err := io.ReadAll(input.Body)
 	if err != nil {
 		return nil, err
@@ -335,6 +341,52 @@ func TestUploadBandwidthLimiterAccountsEveryRead(t *testing.T) {
 		t.Fatalf("rate-limited reads copied %d bytes and charged %d in %d calls", len(got), limiter.total, limiter.calls)
 	}
 }
+
+func TestConfiguredLimiterIsSharedByPutAndMultipartUploads(t *testing.T) {
+	fake := &fakeAPI{}
+	store := newWithAPI(fake, Config{Bucket: "archive", Region: "us-east-1", UploadBytesPerSecond: 256 << 20})
+	deadline := time.Now().Add(400 * 24 * time.Hour).UTC().Truncate(time.Second)
+	putBody := []byte("limited single put")
+	putDigest := sha256.Sum256(putBody)
+	if _, err := store.PutImmutable(context.Background(), "archive/put", bytes.NewReader(putBody), int64(len(putBody)), hex.EncodeToString(putDigest[:]), deadline); err != nil {
+		t.Fatal(err)
+	}
+	putReader, ok := fake.putUploadBody.(*rateLimitedReader)
+	if !ok {
+		t.Fatalf("PutImmutable body type = %T, want *rateLimitedReader", fake.putUploadBody)
+	}
+	if putReader.limiter != store.limiter {
+		t.Fatal("PutImmutable did not use the Store's shared limiter")
+	}
+
+	partBody := bytes.Repeat([]byte("p"), int(minMultipartPartSize))
+	partDigest := sha256.Sum256(partBody)
+	checkpoint := testCheckpoint()
+	checkpoint.SHA256Hex = hex.EncodeToString(partDigest[:])
+	if _, err := store.UploadPart(context.Background(), checkpoint, 1, bytes.NewReader(partBody), int64(len(partBody))); err != nil {
+		t.Fatal(err)
+	}
+	partReader, ok := fake.uploadPartBody.(*rateLimitedReader)
+	if !ok {
+		t.Fatalf("UploadPart body type = %T, want *rateLimitedReader", fake.uploadPartBody)
+	}
+	if partReader.limiter != store.limiter || partReader.limiter != putReader.limiter {
+		t.Fatal("single PUT and multipart upload did not share the same Store limiter")
+	}
+}
+
+func TestRateLimitedReaderReturnsContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reader := &rateLimitedReader{ctx: ctx, r: bytes.NewReader([]byte("payload")), limiter: contextLimiter{}}
+	if _, err := reader.Read(make([]byte, 7)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Read error = %v, want context.Canceled", err)
+	}
+}
+
+type contextLimiter struct{}
+
+func (contextLimiter) WaitN(ctx context.Context, _ int) error { return ctx.Err() }
 
 type countingLimiter struct {
 	total int
