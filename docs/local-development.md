@@ -81,6 +81,17 @@ rtk go run ./cmd/logvault-archive --schedule
 
 The worker still requires the Kubernetes Lease, ledger proof API, VictoriaLogs snapshot directory, separate archive/state buckets, and their credentials described by `cmd/logvault-archive`. `LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND` optionally limits S3 upload bytes, while `LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` limits local snapshot reads, hashing, and verification reads for each partition archive; set the latter to `0` to disable it. Limits are per process/task, not a cross-replica quota. SIGTERM and SIGINT cancel current work and stop the scheduler. Each daily sweep rescans from `LOGVAULT_ARCHIVE_START_DATE`; already committed dates are skipped by the archive state, while exhausted retries are written to stderr and retried on the next sweep. To also send a sanitized webhook event when retries are exhausted, configure `LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL` and optionally `LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN`. HTTPS is required except for loopback HTTP, redirects are not followed, and the payload contains only the event name, partition date, and attempt count.
 
+## Build the runtime image
+
+The root `Dockerfile` builds static `logvault-archive`, `logvault-ledger`, and `logvault-restore` binaries for the requested target platform, then copies them into a non-root distroless runtime. The default entrypoint is the archive worker. Use the same image for the ledger or restore command by overriding the entrypoint; supply cloud identity and all runtime configuration through the deployment environment, not the image.
+
+```sh
+rtk docker build --platform linux/arm64 -t logvault:dev .
+rtk docker image inspect logvault:dev --format '{{.Config.User}} {{json .Config.Entrypoint}}'
+```
+
+This creates a buildable application image, not a production deployment. The current archive process itself holds the partition Lease and updates S3 archive and state buckets, so it does not satisfy the design's future Controller/Sidecar IAM split. Configure the snapshot-root mount and permissions for UID 65532, and use the deployment platform's workload identity; do not bake S3 or ledger credentials into image layers.
+
 For an explicit A-preferred, B-secondary fallback, also configure `LOGVAULT_SECONDARY_SOURCE_INSTANCE`, `LOGVAULT_SECONDARY_SNAPSHOT_ROOT`, and `LOGVAULT_SECONDARY_VICTORIALOGS_URL` (plus the optional `LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY`). The command probes A's bounded `/metrics` endpoint before each partition and again after a failed A archive; B is attempted only when A is unhealthy. B's own ledger proof is still required before snapshot/commit. This process-level mode requires both snapshot roots to be mounted and accessible to the worker. It does not coordinate snapshots across independent A/B PVCs or replace a production Controller deployment.
 
 For workers that each mount only their own PVC, run the same scheduled command in both VictoriaLogs pods with the same Region, partition identity, Lease name/namespace, archive bucket, mutable state bucket, and ledger view. Give the workers distinct `LOGVAULT_LEASE_HOLDER` values. Configure A with its local `LOGVAULT_SOURCE_INSTANCE` and `LOGVAULT_SNAPSHOT_ROOT`; configure B with its own local source/root and set:
