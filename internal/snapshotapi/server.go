@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,11 +35,16 @@ func NewHandler(source archive.SnapshotSource, root, bearerToken string) (http.H
 	if err != nil {
 		return nil, errors.New("resolve snapshot root")
 	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.IsDir() {
+	fileRoot, err := os.OpenRoot(resolved)
+	if err != nil {
 		return nil, errors.New("snapshot root must be an existing directory")
 	}
-	h := &handler{source: source, root: resolved, token: bearerToken}
+	info, err := fileRoot.Stat(".")
+	if err != nil || !info.IsDir() {
+		_ = fileRoot.Close()
+		return nil, errors.New("snapshot root must be an existing directory")
+	}
+	h := &handler{source: source, root: resolved, filesRoot: fileRoot, token: bearerToken}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/snapshots", h.snapshots)
 	mux.HandleFunc("/v1/snapshot-files", h.snapshotFiles)
@@ -47,9 +53,10 @@ func NewHandler(source archive.SnapshotSource, root, bearerToken string) (http.H
 }
 
 type handler struct {
-	source archive.SnapshotSource
-	root   string
-	token  string
+	source    archive.SnapshotSource
+	root      string
+	filesRoot *os.Root
+	token     string
 }
 
 type snapshotsResponse struct {
@@ -170,32 +177,33 @@ func (h *handler) snapshotFiles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid snapshot id", http.StatusBadRequest)
 		return
 	}
-	dir, err := h.snapshotPath(id)
-	if err != nil {
+	if _, err := h.snapshotPath(id); err != nil {
 		http.Error(w, "invalid snapshot id", http.StatusBadRequest)
 		return
 	}
 	files := make([]fileResponse, 0)
-	err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, walkErr error) error {
+	snapshotRoot, err := h.openSnapshotRoot(id)
+	if err != nil {
+		http.Error(w, "snapshot files unavailable", http.StatusNotFound)
+		return
+	}
+	defer snapshotRoot.Close()
+	err = fs.WalkDir(snapshotRoot.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path == dir {
+		if path == "." {
 			return nil
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return errors.New("symlink")
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
+		if entry.Type()&os.ModeSymlink != 0 || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("symlink")
+		}
 		if info.Mode().IsRegular() {
-			rel, err := filepath.Rel(dir, path)
-			if err != nil {
-				return err
-			}
-			files = append(files, fileResponse{Path: filepath.ToSlash(rel), Size: info.Size()})
+			files = append(files, fileResponse{Path: filepath.ToSlash(path), Size: info.Size()})
 		}
 		return nil
 	})
@@ -225,17 +233,21 @@ func (h *handler) snapshotFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid file path", http.StatusBadRequest)
 		return
 	}
-	dir, err := h.snapshotPath(id)
-	if err != nil {
+	if _, err := h.snapshotPath(id); err != nil {
 		http.Error(w, "invalid snapshot id", http.StatusBadRequest)
 		return
 	}
-	filePath, err := h.safePath(dir, rel)
+	snapshotRoot, err := h.openSnapshotRoot(id)
 	if err != nil {
 		http.Error(w, "snapshot file unavailable", http.StatusNotFound)
 		return
 	}
-	f, err := os.Open(filePath)
+	defer snapshotRoot.Close()
+	if err := rejectSymlinkPath(snapshotRoot, rel); err != nil {
+		http.Error(w, "snapshot file unavailable", http.StatusNotFound)
+		return
+	}
+	f, err := snapshotRoot.Open(filepath.FromSlash(rel))
 	if err != nil {
 		http.Error(w, "snapshot file unavailable", http.StatusNotFound)
 		return
@@ -246,37 +258,52 @@ func (h *handler) snapshotFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "snapshot file unavailable", http.StatusNotFound)
 		return
 	}
-	http.ServeContent(w, r, filepath.Base(filePath), info.ModTime(), f)
+	http.ServeContent(w, r, filepath.Base(rel), info.ModTime(), f)
+}
+
+func (h *handler) openSnapshotRoot(id string) (*os.Root, error) {
+	if !validRelativePath(id) {
+		return nil, errors.New("invalid snapshot ID")
+	}
+	if err := rejectSymlinkPath(h.filesRoot, id); err != nil {
+		return nil, err
+	}
+	return h.filesRoot.OpenRoot(filepath.FromSlash(id))
+}
+
+func rejectSymlinkPath(root *os.Root, relative string) error {
+	if !validRelativePath(relative) {
+		return errors.New("invalid relative path")
+	}
+	current := ""
+	for _, segment := range strings.Split(filepath.FromSlash(relative), string(filepath.Separator)) {
+		current = filepath.Join(current, segment)
+		info, err := root.Lstat(current)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("symlink path")
+		}
+	}
+	return nil
 }
 
 func (h *handler) snapshotPath(id string) (string, error) {
 	if !validRelativePath(id) {
 		return "", errors.New("invalid snapshot id")
 	}
-	return h.safePath(h.root, id)
-}
-
-func (h *handler) safePath(base, relative string) (string, error) {
-	if !validRelativePath(relative) {
-		return "", errors.New("invalid relative path")
+	if err := rejectSymlinkPath(h.filesRoot, id); err != nil {
+		return "", err
 	}
-	path := filepath.Join(base, filepath.FromSlash(relative))
-	rel, err := filepath.Rel(base, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", errors.New("path escapes root")
+	info, err := h.filesRoot.Stat(filepath.FromSlash(id))
+	if err != nil {
+		return "", err
 	}
-	current := base
-	for _, segment := range strings.Split(filepath.FromSlash(relative), string(filepath.Separator)) {
-		current = filepath.Join(current, segment)
-		info, err := os.Lstat(current)
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("symlink path")
-		}
+	if !info.IsDir() {
+		return "", errors.New("snapshot ID is not a directory")
 	}
-	return path, nil
+	return filepath.Join(h.root, filepath.FromSlash(id)), nil
 }
 
 func validRelativePath(path string) bool {

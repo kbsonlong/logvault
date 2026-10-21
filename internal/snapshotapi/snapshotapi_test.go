@@ -184,6 +184,19 @@ func TestServerRejectsTraversalAndSymlinks(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("symlink list status=%d, want 404", resp.StatusCode)
 	}
+	resp = doAuthorized(t, ts, http.MethodGet, "/v1/snapshot-file?snapshot_id=snap&path=link", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("symlink read status=%d, want 404", resp.StatusCode)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	resp = doAuthorized(t, ts, http.MethodGet, "/v1/snapshot-files?snapshot_id=escape", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("symlink snapshot root status=%d, want 400", resp.StatusCode)
+	}
 }
 
 func TestClientRejectsNonHTTPSExceptLoopback(t *testing.T) {
