@@ -1,0 +1,143 @@
+# Example dual-source Controller. Replace image, bucket, KMS, Region, ledger,
+# and Service DNS values for the target cluster before applying.
+# Configure the referenced Secret separately; this manifest contains no tokens.
+# Attach cloud workload identity to the ServiceAccount outside this file.
+# Sidecar TLS certificates must be trusted by the image's system roots. Restrict
+# Sidecar API and unauthenticated /metrics network access with NetworkPolicies.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logvault-archive-controller
+  namespace: victoria-logs
+  labels:
+    app.kubernetes.io/name: logvault
+    app.kubernetes.io/component: archive-controller
+spec:
+  replicas: 2
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: logvault
+      app.kubernetes.io/component: archive-controller
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: logvault
+        app.kubernetes.io/component: archive-controller
+    spec:
+      serviceAccountName: logvault-archive-worker
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: archive-controller
+          image: REPLACE_WITH_LOGVAULT_IMAGE
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/logvault-archive"]
+          args: ["--schedule"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: LOGVAULT_ARCHIVE_REGION
+              value: us-east-1
+            - name: LOGVAULT_SOURCE_INSTANCE
+              value: victoria-logs-a
+            - name: LOGVAULT_SECONDARY_SOURCE_INSTANCE
+              value: victoria-logs-b
+            - name: LOGVAULT_SIDECAR_API_URL
+              value: https://logvault-sidecar-a.victoria-logs.svc:9465
+            - name: LOGVAULT_SECONDARY_SIDECAR_API_URL
+              value: https://logvault-sidecar-b.victoria-logs.svc:9465
+            - name: LOGVAULT_SIDECAR_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: logvault-snapshot-api
+                  key: primary-bearer-token
+            - name: LOGVAULT_SECONDARY_SIDECAR_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: logvault-snapshot-api
+                  key: secondary-bearer-token
+            - name: LOGVAULT_VICTORIALOGS_URL
+              value: https://victoria-logs-a.victoria-logs.svc:9428
+            - name: LOGVAULT_ARCHIVE_BUCKET
+              value: logvault-archive
+            - name: LOGVAULT_STATE_BUCKET
+              value: logvault-state
+            - name: LOGVAULT_S3_REGION
+              value: us-east-1
+            - name: LOGVAULT_S3_KMS_KEY_ID
+              value: arn:aws:kms:us-east-1:REPLACE_ACCOUNT_ID:key/REPLACE_KEY_ID
+            - name: LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND
+              value: "10485760"
+            - name: LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND
+              value: "10485760"
+            - name: LOGVAULT_RETENTION_DAYS
+              value: "400"
+            - name: LOGVAULT_KUBE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LOGVAULT_LEASE_HOLDER
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LOGVAULT_LEDGER_URL
+              value: https://logvault-ledger.victoria-logs.svc:8080
+            - name: LOGVAULT_LEDGER_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: logvault-ledger-client
+                  key: reader-bearer-token
+            - name: LOGVAULT_ARCHIVE_START_DATE
+              value: "20261001"
+            - name: LOGVAULT_ARCHIVE_SCHEDULE_UTC
+              value: "02:00"
+            - name: LOGVAULT_ARCHIVE_RETRY_ATTEMPTS
+              value: "3"
+            - name: LOGVAULT_ARCHIVE_RETRY_BASE
+              value: 1s
+            - name: LOGVAULT_ARCHIVE_RETRY_MAX
+              value: 1m
+            - name: LOGVAULT_ARCHIVE_METRICS_ADDR
+              value: ":9464"
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 2
+            failureThreshold: 45
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
