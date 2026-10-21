@@ -19,6 +19,68 @@ type preferredArchiver struct {
 	primaryHealthy func(context.Context) bool
 }
 
+// standbyArchiver always archives from the process-local source. It skips a
+// partition while the preferred worker is healthy and only invokes the local
+// Service after that worker becomes unavailable.
+type standbyArchiver struct {
+	local            archive.PartitionArchiver
+	preferredHealthy func(context.Context) bool
+}
+
+// standbyLeaseManager rechecks the preferred source after acquiring the
+// partition lease. This closes the race where A recovers while B is waiting
+// for the lease.
+type standbyLeaseManager struct {
+	leases           archive.LeaseManager
+	preferredHealthy func(context.Context) bool
+}
+
+func (m standbyLeaseManager) Acquire(ctx context.Context, partitionID string) (archive.ArchiveLease, error) {
+	lease, err := m.leases.Acquire(ctx, partitionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		if releaseErr := lease.Release(context.Background()); releaseErr != nil {
+			return nil, errors.Join(err, releaseErr)
+		}
+		return nil, err
+	}
+	healthy := m.preferredHealthy != nil && m.preferredHealthy(ctx)
+	if err := ctx.Err(); err != nil {
+		if releaseErr := lease.Release(context.Background()); releaseErr != nil {
+			return nil, errors.Join(err, releaseErr)
+		}
+		return nil, err
+	}
+	if healthy {
+		if err := lease.Release(context.Background()); err != nil {
+			return nil, fmt.Errorf("release standby lease after preferred source recovered: %w", err)
+		}
+		return nil, archive.ErrPreferredSourceHealthy
+	}
+	return lease, nil
+}
+
+func (a standbyArchiver) Archive(ctx context.Context, partitionDate string) (archive.State, error) {
+	if err := ctx.Err(); err != nil {
+		return archive.State{}, err
+	}
+	if a.preferredHealthy != nil && a.preferredHealthy(ctx) {
+		if err := ctx.Err(); err != nil {
+			return archive.State{}, err
+		}
+		return archive.State{}, archive.ErrPreferredSourceHealthy
+	}
+	if err := ctx.Err(); err != nil {
+		return archive.State{}, err
+	}
+	if a.local == nil {
+		return archive.State{}, errors.New("standby local archiver is required")
+	}
+	return a.local.Archive(ctx, partitionDate)
+}
+
 func (a preferredArchiver) Archive(ctx context.Context, partitionDate string) (archive.State, error) {
 	// Avoid switching a durable in-progress attempt away from B merely to learn
 	// that A is still unavailable on every scheduler retry.

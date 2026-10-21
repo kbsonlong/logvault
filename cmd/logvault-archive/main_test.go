@@ -137,6 +137,25 @@ func TestParseConfigOptionalSecondarySource(t *testing.T) {
 	}
 }
 
+func TestParseConfigRejectsStandbyWithDualRootSettings(t *testing.T) {
+	env := testEnv()
+	env["LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"] = "https://victoria-logs-a.example"
+	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
+	env["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/var/lib/victoria-logs-b/snapshots"
+	env["LOGVAULT_SECONDARY_VICTORIALOGS_URL"] = "https://victoria-logs-b.example"
+	if _, err := parseWithEnv(env, "--partition=20240101"); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("parseConfig accepted both standby and dual-root modes: %v", err)
+	}
+
+	delete(env, "LOGVAULT_SECONDARY_SOURCE_INSTANCE")
+	delete(env, "LOGVAULT_SECONDARY_SNAPSHOT_ROOT")
+	delete(env, "LOGVAULT_SECONDARY_VICTORIALOGS_URL")
+	cfg, err := parseWithEnv(env, "--partition=20240101")
+	if err != nil || cfg.standbyPreferredURL != "https://victoria-logs-a.example" {
+		t.Fatalf("parse standalone standby config: config=%+v error=%v", cfg, err)
+	}
+}
+
 func TestParseConfigOptionalAlertWebhook(t *testing.T) {
 	env := testEnv()
 	cfg, err := parseWithEnv(env, "--partition=20240101")

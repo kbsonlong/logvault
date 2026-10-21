@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// ErrPreferredSourceHealthy indicates that a standby worker intentionally
+// skipped a partition because its preferred source is healthy.
+var ErrPreferredSourceHealthy = errors.New("preferred archive source is healthy")
+
 // PartitionArchiver archives one UTC date partition.
 type PartitionArchiver interface {
 	Archive(ctx context.Context, partitionDate string) (State, error)
@@ -51,7 +55,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 }
 
 // RunOnce scans all dates whose partition end is at least 48 hours old.
-// Already committed partitions are treated as successful idempotent skips.
+// Already committed partitions and intentional standby skips are successful.
 func (s *Scheduler) RunOnce(ctx context.Context) error {
 	if err := s.validate(); err != nil {
 		return err
@@ -79,7 +83,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) error {
 	for attempt := 1; attempt <= s.RetryAttempts; attempt++ {
 		_, err := s.Archiver.Archive(ctx, partitionDate)
-		if err == nil || errors.Is(err, ErrAlreadyCommitted) {
+		if err == nil || errors.Is(err, ErrAlreadyCommitted) || errors.Is(err, ErrPreferredSourceHealthy) {
 			return nil
 		}
 		if ctx.Err() != nil {

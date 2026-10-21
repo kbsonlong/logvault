@@ -39,6 +39,7 @@ type config struct {
 	secondarySnapshotRoot string
 	secondaryVlogsURL     string
 	secondaryAuthKey      string
+	standbyPreferredURL   string
 	archiveBucket         string
 	stateBucket           string
 	s3Region              string
@@ -131,7 +132,15 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		Completeness: completeness,
 	}
 	var archiver archive.PartitionArchiver = &service
-	if cfg.secondarySource != "" {
+	if cfg.standbyPreferredURL != "" {
+		probe, err := newVictoriaLogsHealthProbe(cfg.standbyPreferredURL, 3*time.Second)
+		if err != nil {
+			return errors.New("configure preferred VictoriaLogs health check")
+		}
+		localService := service
+		localService.Leases = standbyLeaseManager{leases: leases, preferredHealthy: probe.Healthy}
+		archiver = standbyArchiver{local: &localService, preferredHealthy: probe.Healthy}
+	} else if cfg.secondarySource != "" {
 		secondarySource, err := vlogs.NewClient(cfg.secondaryVlogsURL, nil, cfg.secondaryAuthKey, cfg.secondarySnapshotRoot)
 		if err != nil {
 			return errors.New("configure secondary VictoriaLogs snapshot source")
@@ -167,7 +176,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		}
 		return scheduler.Run(ctx)
 	}
-	if _, err := archiver.Archive(ctx, cfg.partitionDate); err != nil {
+	if _, err := archiver.Archive(ctx, cfg.partitionDate); err != nil && !errors.Is(err, archive.ErrPreferredSourceHealthy) {
 		return errors.New("archive operation failed")
 	}
 	return nil
@@ -253,6 +262,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	cfg.secondarySnapshotRoot = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SNAPSHOT_ROOT"))
 	cfg.secondaryVlogsURL = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_URL"))
 	cfg.secondaryAuthKey = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"))
+	cfg.standbyPreferredURL = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STANDBY_PREFERRED_URL"))
 	secondarySettings := []string{cfg.secondarySource, cfg.secondarySnapshotRoot, cfg.secondaryVlogsURL}
 	secondaryPresent := 0
 	for _, value := range secondarySettings {
@@ -268,6 +278,9 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	if secondaryPresent == len(secondarySettings) && cfg.secondarySource == cfg.source {
 		return config{}, errors.New("primary and secondary source instances must differ")
+	}
+	if cfg.standbyPreferredURL != "" && secondaryPresent != 0 {
+		return config{}, errors.New("standby preferred URL cannot be combined with secondary source settings")
 	}
 	if cfg.archiveBucket, err = get("LOGVAULT_ARCHIVE_BUCKET"); err != nil {
 		return config{}, err
