@@ -23,34 +23,39 @@ import (
 )
 
 type config struct {
-	partitionDate string
-	schedule      bool
-	startDate     string
-	scheduleRunAt time.Duration
-	retryAttempts int
-	retryBase     time.Duration
-	retryMax      time.Duration
-	region        string
-	source        string
-	snapshotRoot  string
-	vlogsURL      string
-	vlogsAuthKey  string
-	archiveBucket string
-	stateBucket   string
-	s3Region      string
-	s3Endpoint    string
-	accessKey     string
-	secretKey     string
-	sessionToken  string
-	kmsKeyID      string
-	uploadRate    int64
-	retentionDays int
-	namespace     string
-	leaseHolder   string
-	ledgerURL     string
-	ledgerToken   string
-	alertWebhook  string
-	alertToken    string
+	partitionDate         string
+	schedule              bool
+	startDate             string
+	scheduleRunAt         time.Duration
+	retryAttempts         int
+	retryBase             time.Duration
+	retryMax              time.Duration
+	region                string
+	source                string
+	snapshotRoot          string
+	vlogsURL              string
+	vlogsAuthKey          string
+	secondarySource       string
+	secondarySnapshotRoot string
+	secondaryVlogsURL     string
+	secondaryAuthKey      string
+	archiveBucket         string
+	stateBucket           string
+	s3Region              string
+	s3Endpoint            string
+	accessKey             string
+	secretKey             string
+	sessionToken          string
+	kmsKeyID              string
+	uploadRate            int64
+	localReadRate         int64
+	retentionDays         int
+	namespace             string
+	leaseHolder           string
+	ledgerURL             string
+	ledgerToken           string
+	alertWebhook          string
+	alertToken            string
 }
 
 func main() {
@@ -119,14 +124,37 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		Config: archive.Config{
 			Region: cfg.region, SourceInstance: cfg.source,
 			SnapshotRoot: cfg.snapshotRoot, RetentionDays: cfg.retentionDays,
+			LocalReadBytesPerSecond: cfg.localReadRate,
 		},
 		Source: source, Objects: archive.S3Objects{Store: archiveStore},
 		States: archive.S3StateStore{Store: stateStore}, Leases: leases,
 		Completeness: completeness,
 	}
+	var archiver archive.PartitionArchiver = &service
+	if cfg.secondarySource != "" {
+		secondarySource, err := vlogs.NewClient(cfg.secondaryVlogsURL, nil, cfg.secondaryAuthKey, cfg.secondarySnapshotRoot)
+		if err != nil {
+			return errors.New("configure secondary VictoriaLogs snapshot source")
+		}
+		secondaryService := archive.Service{
+			Config: archive.Config{
+				Region: cfg.region, SourceInstance: cfg.secondarySource,
+				SnapshotRoot: cfg.secondarySnapshotRoot, RetentionDays: cfg.retentionDays,
+				LocalReadBytesPerSecond: cfg.localReadRate,
+			},
+			Source: secondarySource, Objects: archive.S3Objects{Store: archiveStore},
+			States: archive.S3StateStore{Store: stateStore}, Leases: leases,
+			Completeness: completeness,
+		}
+		probe, err := newVictoriaLogsHealthProbe(cfg.vlogsURL, 3*time.Second)
+		if err != nil {
+			return errors.New("configure primary VictoriaLogs health check")
+		}
+		archiver = preferredArchiver{primary: &service, secondary: &secondaryService, primaryHealthy: probe.Healthy}
+	}
 	if cfg.schedule {
 		scheduler := archive.Scheduler{
-			Archiver: &service, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
+			Archiver: archiver, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
 			RetryAttempts: cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
 			OnFailure: func(partitionDate string, attempts int) {
 				fmt.Fprintf(os.Stderr, "logvault-archive: scheduled partition %s exhausted retries\n", partitionDate)
@@ -139,7 +167,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		}
 		return scheduler.Run(ctx)
 	}
-	if _, err := service.Archive(ctx, cfg.partitionDate); err != nil {
+	if _, err := archiver.Archive(ctx, cfg.partitionDate); err != nil {
 		return errors.New("archive operation failed")
 	}
 	return nil
@@ -221,6 +249,26 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 	cfg.vlogsAuthKey = strings.TrimSpace(getenv("LOGVAULT_VICTORIALOGS_AUTH_KEY"))
+	cfg.secondarySource = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SOURCE_INSTANCE"))
+	cfg.secondarySnapshotRoot = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_SNAPSHOT_ROOT"))
+	cfg.secondaryVlogsURL = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_URL"))
+	cfg.secondaryAuthKey = strings.TrimSpace(getenv("LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"))
+	secondarySettings := []string{cfg.secondarySource, cfg.secondarySnapshotRoot, cfg.secondaryVlogsURL}
+	secondaryPresent := 0
+	for _, value := range secondarySettings {
+		if value != "" {
+			secondaryPresent++
+		}
+	}
+	if secondaryPresent == 0 && cfg.secondaryAuthKey != "" {
+		return config{}, errors.New("secondary VictoriaLogs auth key requires a configured secondary source")
+	}
+	if secondaryPresent != 0 && secondaryPresent != len(secondarySettings) {
+		return config{}, errors.New("secondary source instance, snapshot root, and VictoriaLogs URL must be configured together")
+	}
+	if secondaryPresent == len(secondarySettings) && cfg.secondarySource == cfg.source {
+		return config{}, errors.New("primary and secondary source instances must differ")
+	}
 	if cfg.archiveBucket, err = get("LOGVAULT_ARCHIVE_BUCKET"); err != nil {
 		return config{}, err
 	}
@@ -248,6 +296,12 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		cfg.uploadRate, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || cfg.uploadRate <= 0 {
 			return config{}, errors.New("S3 upload rate must be a positive integer")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND")); raw != "" {
+		cfg.localReadRate, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || cfg.localReadRate < 0 {
+			return config{}, errors.New("local archive read rate must be a non-negative integer")
 		}
 	}
 	retentionRaw, err := get("LOGVAULT_RETENTION_DAYS")

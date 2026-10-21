@@ -63,6 +63,7 @@ func TestParseConfigRejectsUnsafeOrIncompleteSettings(t *testing.T) {
 		{"access key without secret", func(env map[string]string) { env["LOGVAULT_S3_ACCESS_KEY"] = "access" }},
 		{"secret without access key", func(env map[string]string) { env["LOGVAULT_S3_SECRET_KEY"] = "super-secret-value" }},
 		{"invalid upload rate", func(env map[string]string) { env["LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND"] = "0" }},
+		{"invalid local read rate", func(env map[string]string) { env["LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND"] = "-1" }},
 		{"non-integer retention", func(env map[string]string) { env["LOGVAULT_RETENTION_DAYS"] = "365.5" }},
 		{"short retention", func(env map[string]string) { env["LOGVAULT_RETENTION_DAYS"] = "365" }},
 	}
@@ -89,12 +90,50 @@ func TestParseConfigOptionalValues(t *testing.T) {
 	env["LOGVAULT_S3_SECRET_KEY"] = "secret"
 	env["LOGVAULT_S3_SESSION_TOKEN"] = "session"
 	env["LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND"] = "1048576"
+	env["LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND"] = "2097152"
 	cfg, err := parseWithEnv(env, "--partition=20240101")
 	if err != nil {
 		t.Fatalf("parse valid optional config: %v", err)
 	}
-	if cfg.vlogsAuthKey != "vl-auth" || cfg.s3Endpoint != "https://s3.example" || cfg.uploadRate != 1048576 || cfg.sessionToken != "session" {
+	if cfg.vlogsAuthKey != "vl-auth" || cfg.s3Endpoint != "https://s3.example" || cfg.uploadRate != 1048576 || cfg.localReadRate != 2097152 || cfg.sessionToken != "session" {
 		t.Fatalf("optional values were not parsed: %+v", cfg)
+	}
+}
+
+func TestParseConfigOptionalSecondarySource(t *testing.T) {
+	env := testEnv()
+	env["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
+	env["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/var/lib/victoria-logs-b/snapshots"
+	env["LOGVAULT_SECONDARY_VICTORIALOGS_URL"] = "https://victoria-logs-b.example"
+	env["LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"] = "vl-b-auth"
+	cfg, err := parseWithEnv(env, "--partition=20240101")
+	if err != nil {
+		t.Fatalf("parse explicit secondary source: %v", err)
+	}
+	if cfg.secondarySource != "vl-prod-b" || cfg.secondarySnapshotRoot != "/var/lib/victoria-logs-b/snapshots" || cfg.secondaryVlogsURL != "https://victoria-logs-b.example" || cfg.secondaryAuthKey != "vl-b-auth" {
+		t.Fatalf("secondary source config was not parsed: %+v", cfg)
+	}
+
+	for _, change := range []func(map[string]string){
+		func(values map[string]string) { delete(values, "LOGVAULT_SECONDARY_SNAPSHOT_ROOT") },
+		func(values map[string]string) {
+			values["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = values["LOGVAULT_SOURCE_INSTANCE"]
+		},
+		func(values map[string]string) {
+			delete(values, "LOGVAULT_SECONDARY_SOURCE_INSTANCE")
+			delete(values, "LOGVAULT_SECONDARY_SNAPSHOT_ROOT")
+			delete(values, "LOGVAULT_SECONDARY_VICTORIALOGS_URL")
+			values["LOGVAULT_SECONDARY_VICTORIALOGS_AUTH_KEY"] = "orphan-auth"
+		},
+	} {
+		values := testEnv()
+		values["LOGVAULT_SECONDARY_SOURCE_INSTANCE"] = "vl-prod-b"
+		values["LOGVAULT_SECONDARY_SNAPSHOT_ROOT"] = "/var/lib/victoria-logs-b/snapshots"
+		values["LOGVAULT_SECONDARY_VICTORIALOGS_URL"] = "https://victoria-logs-b.example"
+		change(values)
+		if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
+			t.Fatal("parseConfig accepted an incomplete or ambiguous secondary source configuration")
+		}
 	}
 }
 
