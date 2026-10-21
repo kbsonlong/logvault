@@ -2,8 +2,8 @@
 {{- if ne .Values.archive.timezone .Values.victoriaLogs.timezone }}
 {{- fail "archive.timezone must match victoriaLogs.timezone" }}
 {{- end }}
-{{- if not (has .Values.archive.topology (list "cluster" "instances")) }}
-{{- fail "archive.topology must be cluster or instances" }}
+{{- if not (has .Values.archive.topology (list "cluster" "replicated")) }}
+{{- fail "archive.topology must be cluster or replicated" }}
 {{- end }}
 {{- if not (regexMatch "^[0-9]{8}$" .Values.archive.startDate) }}
 {{- fail "archive.startDate must use YYYYMMDD" }}
@@ -22,6 +22,7 @@ metadata:
     {{- include "logvault.labels" . | nindent 4 }}
 data:
   LOGVAULT_ARCHIVE_TOPOLOGY: {{ .Values.archive.topology | quote }}
+  LOGVAULT_ARCHIVE_CLUSTER_NAME: {{ default .Release.Name .Values.archive.clusterName | quote }}
   LOGVAULT_ARCHIVE_REGION: {{ .Values.archive.region | quote }}
   LOGVAULT_SNAPSHOT_ROOT: {{ .Values.archive.snapshotRoot | quote }}
   LOGVAULT_VICTORIALOGS_URL: {{ .Values.archive.victoriaLogsURL | quote }}

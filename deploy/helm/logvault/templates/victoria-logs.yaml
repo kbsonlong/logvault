@@ -132,6 +132,10 @@ spec:
                   fieldPath: metadata.namespace
             - name: LOGVAULT_ARCHIVE_REGION
               value: {{ .Values.archive.region | quote }}
+            - name: LOGVAULT_ARCHIVE_STORAGE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: LOGVAULT_ARCHIVE_LEADER_LEASE_ID
               value: {{ printf "%s-archive-leader" (include "logvault.fullname" .) | quote }}
             - name: LOGVAULT_SOURCE_INSTANCE

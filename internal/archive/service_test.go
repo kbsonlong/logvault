@@ -34,7 +34,7 @@ func TestArchiveCommitsVerifiedSnapshotAndCleansIt(t *testing.T) {
 	if got.Committed.Commit.VersionID == "" || got.Committed.Manifest.VersionID == "" {
 		t.Fatalf("commit and manifest must reference immutable S3 versions: %+v", got.Committed)
 	}
-	wantPrefix := objectPrefix("us-east-1", "20261019", got.Committed.AttemptID)
+	wantPrefix := objectPrefix("us-east-1", "", "", "20261019", got.Committed.AttemptID)
 	if got.ObjectPrefix != wantPrefix || !strings.HasPrefix(got.Committed.Manifest.Key, wantPrefix) {
 		t.Fatalf("archive object prefix = %q, manifest key = %q, want prefix %q", got.ObjectPrefix, got.Committed.Manifest.Key, wantPrefix)
 	}
@@ -71,8 +71,35 @@ func TestLegacyArchiveStateUsesUnprefixedRegionObjectLayout(t *testing.T) {
 	if got, want := stateObjectPrefix(committedState), legacyObjectPrefix("20261019", "attempt-committed"); got != want {
 		t.Fatalf("legacy committed object prefix = %q, want %q", got, want)
 	}
-	if got, want := objectPrefix("cluster/prod", "20261019", "attempt-new"), "region=cluster%2Fprod/partition=20261019/attempt=attempt-new/"; got != want {
+	if got, want := objectPrefix("cluster/prod", "", "", "20261019", "attempt-new"), "region=cluster%2Fprod/partition=20261019/attempt=attempt-new/"; got != want {
 		t.Fatalf("region-scoped object prefix = %q, want %q", got, want)
+	}
+	if got, want := objectPrefix("kind-local", "prod-vl", "vlstorage-1", "20261019", "attempt-new"), "region=kind-local/cluster=prod-vl/storage=vlstorage-1/partition=20261019/attempt=attempt-new/"; got != want {
+		t.Fatalf("cluster object prefix = %q, want %q", got, want)
+	}
+	if got, want := partitionIdentity("kind-local", "prod-vl", "vlstorage-1", "20261019"), "kind-local/cluster=prod-vl/storage=vlstorage-1/20261019"; got != want {
+		t.Fatalf("cluster partition ID = %q, want %q", got, want)
+	}
+}
+
+func TestClusterArchiveUsesPerStoragePartitionAndS3Prefix(t *testing.T) {
+	root := t.TempDir()
+	source := &testSnapshotSource{root: root, content: []byte("shard")}
+	service := testService(root, source, newTestStateStore(), newTestObjectStore())
+	service.Config.ClusterName = "prod-vl"
+	service.Config.StorageID = "vlstorage-1"
+
+	state, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantID := "us-east-1/cluster=prod-vl/storage=vlstorage-1/20261019"
+	wantPrefix := "region=us-east-1/cluster=prod-vl/storage=vlstorage-1/partition=20261019/attempt="
+	if state.PartitionID != wantID || state.ClusterName != "prod-vl" || state.StorageID != "vlstorage-1" || !strings.HasPrefix(state.ObjectPrefix, wantPrefix) {
+		t.Fatalf("cluster archive identity = partition %q cluster %q storage %q prefix %q", state.PartitionID, state.ClusterName, state.StorageID, state.ObjectPrefix)
+	}
+	if state.Committed == nil || !strings.HasPrefix(state.Committed.Manifest.Key, wantPrefix) {
+		t.Fatalf("cluster manifest key does not include its storage identity: %+v", state.Committed)
 	}
 }
 

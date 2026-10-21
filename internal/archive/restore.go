@@ -48,7 +48,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if state.PartitionID != partitionID || state.Region == "" || state.PartitionDate == "" {
 		return Manifest{}, errors.New("archive state identity is incomplete or does not match the requested partition")
 	}
-	if _, err := time.Parse("20060102", state.PartitionDate); err != nil || state.PartitionID != state.Region+"/"+state.PartitionDate {
+	if _, err := time.Parse("20060102", state.PartitionDate); err != nil || state.PartitionID != partitionIdentity(state.Region, state.ClusterName, state.StorageID, state.PartitionDate) {
 		return Manifest{}, errors.New("archive state has an invalid region or UTC partition date")
 	}
 	if state.Committed == nil || state.CommittedGeneration < 1 || state.Committed.ArchiveGeneration != state.CommittedGeneration {
@@ -91,7 +91,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 		return Manifest{}, fmt.Errorf("decode manifest: %w", err)
 	}
 	if !manifest.Verified || manifest.SchemaVersion != 1 || manifest.PartitionID != state.PartitionID ||
-		manifest.Region != state.Region || manifest.Partition != state.PartitionDate ||
+		manifest.Region != state.Region || manifest.ClusterName != state.ClusterName || manifest.StorageID != state.StorageID || manifest.Partition != state.PartitionDate ||
 		manifest.AttemptID != state.Committed.AttemptID || manifest.ArchiveGeneration != state.CommittedGeneration ||
 		manifest.SourceInstance != state.Committed.SourceInstance || manifest.FencingToken != state.Committed.FencingToken ||
 		!manifest.RetainUntil.Equal(state.Committed.Manifest.RetainUntil) || manifest.FileCount != len(manifest.Files) || len(manifest.Files) == 0 {

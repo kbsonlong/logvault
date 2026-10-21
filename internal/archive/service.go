@@ -22,6 +22,8 @@ import (
 
 type Config struct {
 	Region                  string
+	ClusterName             string
+	StorageID               string
 	SourceInstance          string
 	SnapshotRoot            string
 	RetentionDays           int
@@ -47,7 +49,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	if err := s.validate(partitionDate); err != nil {
 		return State{}, err
 	}
-	partitionID := s.Config.Region + "/" + partitionDate
+	partitionID := partitionIdentity(s.Config.Region, s.Config.ClusterName, s.Config.StorageID, partitionDate)
 	attemptID, err := randomID()
 	if err != nil {
 		return State{}, err
@@ -148,6 +150,7 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	retainUntil := partitionEnd(partitionDate).Add(time.Duration(s.Config.RetentionDays) * 24 * time.Hour)
 	manifest := Manifest{
 		SchemaVersion: 1, Project: "LogVault", Region: s.Config.Region,
+		ClusterName: s.Config.ClusterName, StorageID: s.Config.StorageID,
 		Partition: partitionDate, PartitionID: partitionID,
 		SourceInstance: s.Config.SourceInstance, AttemptID: attemptID,
 		ArchiveGeneration: archiveGeneration, FencingToken: state.FencingToken,
@@ -721,7 +724,7 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 			state.AttemptObjects = nil
 		}
 		if state.ActiveAttemptID != attemptID {
-			state.ObjectPrefix = objectPrefix(s.Config.Region, partitionDate, attemptID)
+			state.ObjectPrefix = objectPrefix(s.Config.Region, s.Config.ClusterName, s.Config.StorageID, partitionDate, attemptID)
 		}
 		state.ActiveAttemptID = attemptID
 		state.ActiveSourceInstance = sourceInstance
@@ -739,7 +742,8 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 	}
 	state = State{
 		SchemaVersion: 1, PartitionID: partitionID, Region: s.Config.Region,
-		PartitionDate: partitionDate, ObjectPrefix: objectPrefix(s.Config.Region, partitionDate, attemptID),
+		ClusterName: s.Config.ClusterName, StorageID: s.Config.StorageID,
+		PartitionDate: partitionDate, ObjectPrefix: objectPrefix(s.Config.Region, s.Config.ClusterName, s.Config.StorageID, partitionDate, attemptID),
 		Status: StatusLocked, ActiveSourceInstance: sourceInstance,
 		ActiveAttemptID: attemptID, FencingToken: max64(1, leaseToken),
 		UpdatedAt: s.now(),
@@ -818,7 +822,7 @@ func (s *Service) needsReconciliation(ctx context.Context, state State, etag str
 }
 
 func (s *Service) validate(date string) error {
-	if s.Config.Region == "" || s.Config.SourceInstance == "" {
+	if s.Config.Region == "" || s.Config.SourceInstance == "" || (s.Config.ClusterName == "") != (s.Config.StorageID == "") {
 		return errors.New("region and source instance are required")
 	}
 	if s.Source == nil || s.Objects == nil || s.States == nil || s.Leases == nil {
@@ -857,8 +861,19 @@ func partitionEnd(date string) time.Time {
 	return parsed.UTC().Add(24 * time.Hour)
 }
 
-func objectPrefix(region, date, attemptID string) string {
-	return "region=" + url.PathEscape(region) + "/partition=" + date + "/attempt=" + attemptID + "/"
+func partitionIdentity(region, clusterName, storageID, date string) string {
+	if clusterName == "" && storageID == "" {
+		return region + "/" + date
+	}
+	return region + "/cluster=" + url.PathEscape(clusterName) + "/storage=" + url.PathEscape(storageID) + "/" + date
+}
+
+func objectPrefix(region, clusterName, storageID, date, attemptID string) string {
+	prefix := "region=" + url.PathEscape(region) + "/"
+	if clusterName != "" && storageID != "" {
+		prefix += "cluster=" + url.PathEscape(clusterName) + "/storage=" + url.PathEscape(storageID) + "/"
+	}
+	return prefix + "partition=" + date + "/attempt=" + attemptID + "/"
 }
 
 func legacyObjectPrefix(date, attemptID string) string {

@@ -8,9 +8,9 @@
 
 - `logvault archive --partition YYYYMMDD`：手动归档一个分区。
 - `logvault archive --schedule`：在 VictoriaLogs storage Pod 的独立 Archive 容器中运行调度器。
-- `logvault restore --partition <region>/YYYYMMDD --destination <new-directory>`：下载并验证已提交归档。
+- `logvault restore --partition <partition-id> --destination <new-directory>`：下载并验证已提交归档；集群模式的 ID 包含 region、cluster、storage 和日期。
 
-每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。`LOGVAULT_ARCHIVE_TOPOLOGY` 选择归档身份模式：`cluster` 下候选 Archive 共享 leader Lease、region 和逻辑 source ID，只由一个健康 leader 归档；`instances` 下每个 Pod 派生独立 Lease、region 和 source ID，分别归档。Helm chart 默认用 `cluster` 模式，因为 Vector 配置三个独立 sink，把每条日志分别写入三份单机存储，作为一个逻辑归档流。VictoriaLogs 本身不复制数据，也不提供聚合查询。当前 `cluster` 模式只从 leader 所在 Pod 的本地 API/PVC 创建快照；它还不是 VictoriaLogs 分布式集群的全节点一致性快照实现。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
+每个 VictoriaLogs Pod 内的 Archive 容器访问同 Pod 的 VictoriaLogs HTTP API 和共享 PVC。`LOGVAULT_ARCHIVE_TOPOLOGY=replicated` 用于多个接收相同日志的独立单实例：所有 Archive 共用一个 leader Lease 和归档身份，只归档一份副本。`cluster` 用于分布式 VictoriaLogs：每个 `vlstorage` 使用 `(cluster name, storage ID)` 独立选主并归档本地 shard；各 shard 的状态和 S3 对象有独立身份，同时在对象键中归入同一个 cluster 前缀。Helm chart 的三副本示例是三个独立单机存储，因此默认 `replicated`。没有独立 Controller，也没有 sidecar 命令或跨 Pod 快照 HTTP 服务。
 
 采集完整性属于 Vector 到 VictoriaLogs 的链路。LogVault 不读取 Vector checkpoint，也不接收 Vector receipt。其保证从 VictoriaLogs 创建出的快照开始：逐文件计算 SHA-256，将对象写入 S3，按精确对象版本复读并校验，最后提交 Manifest 和 Commit。`verified` 只表示归档快照字节经过校验，不代表上游日志采集无丢失。
 
@@ -34,7 +34,7 @@ flowchart LR
   R -->|按版本下载并校验| S3
 ```
 
-Vector 对同一 source 配置三个 sink，将每条日志分别扇出到三个 VictoriaLogs 实例；实例仍各自保存数据，查询时需指定具体实例。`cluster` 归档模式下 leader 直接读取本地快照 PVC，并向共享 region 提交一份归档；因此依赖 Vector 将日志写到所有实例，且不提供三份存储间的原子一致性或落后副本修复。`instances` 模式为每个 Pod 使用独立 region，状态和对象在 S3 中分开。只有归档对象和状态写入 S3。生产部署应给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
+Vector 对同一 source 配置三个 sink，将每条日志分别扇出到三个 VictoriaLogs 实例；实例仍各自保存数据，查询时需指定具体实例。`replicated` 模式由共享 Lease 选出一个健康 Archive，从一个本地快照 PVC 提交一份归档；它依赖 Vector 将日志写到所有副本，不提供副本间原子一致性或落后副本修复。真正分布式集群使用 `cluster` 模式，每个 storage Pod 独立归档本地数据分片，完整恢复时需要恢复同一 cluster/date 下所有 storage 成员。只有归档对象和状态写入 S3。生产部署应给 PVC、VictoriaLogs API、工作负载身份和 Kubernetes Lease 权限配置适当权限。
 
 ## 3. 组件职责
 
@@ -87,7 +87,7 @@ sequenceDiagram
 核心不变量：
 
 1. 健康检查通过后才参与选主；获胜后再次检查。VictoriaLogs 不健康、Lease 失效或进程收到 SIGTERM 时，取消调度与当前任务。
-2. Leader Lease 负责从多个 Archive 容器中选择一个调度副本；候选者必须共享 leader Lease ID、region 和逻辑 source ID。分区 Lease 负责同一 region/date 分区互斥；State Bucket 的 ETag CAS 负责持久化并发保护。三者不能互相替代。
+2. Leader Lease 负责从 Archive 容器中选择调度副本：复制模式下同一副本组共享一个 Lease；分布式集群模式下每个 cluster/storage 成员单独选主。分区 Lease 负责同一归档分区互斥；State Bucket 的 ETag CAS 负责持久化并发保护。三者不能互相替代。
 3. 归档对象不可变。状态 Bucket 必须支持条件写且不能启用阻止覆盖的默认 Object Lock；归档 Bucket 启用版本控制和 Object Lock。
 4. multipart 上传进度写入状态对象。进程重启后通过 S3 `ListParts` 对账；上传中断不能被当作已提交归档。
 5. `COMMIT_DECIDED` 是持久化决定。恢复者必须完成同一 Manifest、Commit 与 generation，不能在恢复时切换 attempt。
@@ -106,7 +106,7 @@ region=<escaped-region>/partition=<YYYYMMDD>/attempt=<id>/manifest.json
 region=<escaped-region>/partition=<YYYYMMDD>/attempt=<id>/commit.json
 ```
 
-Manifest 记录来源实例、attempt、generation、fencing token、每个数据对象的 key、大小、SHA-256、精确版本 ID 和保留截止时间。Commit 引用 Manifest。独立 State Bucket 的 key 由 region/date 分区标识生成。Archive 和 State Bucket 必须分开。旧版本对象仍使用 `partition=<date>/attempt=<id>/...`；State 中新增的 `object_prefix` 记录新格式，缺少该字段的旧状态按旧前缀恢复，因此无需搬迁现存对象。当前命名适合一个逻辑快照流；真正的分布式 VictoriaLogs 集群若分别快照多个 storage 节点，还需在对象 key 和 Manifest 中加入稳定的 storage-node ID，并协调全节点快照边界。
+Manifest 记录来源实例、attempt、generation、fencing token、每个数据对象的 key、大小、SHA-256、精确版本 ID 和保留截止时间；分布式模式还记录 cluster name 和 storage ID。Commit 引用 Manifest。独立 State Bucket 的 key 由分区 ID 生成：复制模式为 region/date，集群模式增加 cluster/storage 身份。Archive 和 State Bucket 必须分开。旧版本对象仍使用 `partition=<date>/attempt=<id>/...`；State 中的 `object_prefix` 记录新对象路径，缺少该字段的旧状态按旧前缀恢复，因此无需搬迁现存对象。分布式模式下每个 storage 成员有自己的状态与对象前缀，完整恢复同一日期的数据需要收集该集群所有成员的归档。
 
 常见状态路径：
 
@@ -125,7 +125,8 @@ LOCKED -> SNAPSHOTTED -> UPLOADING -> VERIFIED -> UPLOADED
 
 ```text
 LOGVAULT_ARCHIVE_LEADER_ELECTION=true
-LOGVAULT_ARCHIVE_TOPOLOGY=cluster # cluster 或 instances
+LOGVAULT_ARCHIVE_TOPOLOGY=replicated # replicated 或 cluster
+# cluster 模式时还要设置：LOGVAULT_ARCHIVE_CLUSTER_NAME=prod-vl
 LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<所有候选 Archive 副本共享的 Lease ID>
 LOGVAULT_SNAPSHOT_ROOT=<VictoriaLogs 快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428

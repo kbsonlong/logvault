@@ -143,7 +143,7 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 			if ref.VersionID != second.Committed.Manifest.VersionID {
 				t.Fatalf("manifest version = %q, want committed version %q", ref.VersionID, second.Committed.Manifest.VersionID)
 			}
-			dataKey := objectPrefix(service.Config.Region, partitionDate, second.Committed.AttemptID) + "data/snapshot-0000/partition.dat"
+			dataKey := objectPrefix(service.Config.Region, service.Config.ClusterName, service.Config.StorageID, partitionDate, second.Committed.AttemptID) + "data/snapshot-0000/partition.dat"
 			dataBody, dataRef, err := (S3Objects{Store: archiveStore}).Get(ctx, dataKey, "")
 			if err != nil {
 				t.Fatal(err)

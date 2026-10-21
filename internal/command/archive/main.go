@@ -33,6 +33,8 @@ type config struct {
 	retryBase                 time.Duration
 	retryMax                  time.Duration
 	region                    string
+	clusterName               string
+	storageID                 string
 	source                    string
 	snapshotRoot              string
 	vlogsURL                  string
@@ -119,7 +121,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	}
 	service := archive.Service{
 		Config: archive.Config{
-			Region: cfg.region, SourceInstance: cfg.source,
+			Region: cfg.region, ClusterName: cfg.clusterName, StorageID: cfg.storageID, SourceInstance: cfg.source,
 			SnapshotRoot: cfg.snapshotRoot, RetentionDays: cfg.retentionDays,
 			LocalReadBytesPerSecond: cfg.localReadRate,
 		},
@@ -264,10 +266,10 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	cfg.schedule = *schedule
 	cfg.topology = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_TOPOLOGY"))
 	if cfg.topology == "" {
-		cfg.topology = "cluster"
+		cfg.topology = "replicated"
 	}
-	if cfg.topology != "cluster" && cfg.topology != "instances" {
-		return config{}, errors.New("LOGVAULT_ARCHIVE_TOPOLOGY must be cluster or instances")
+	if cfg.topology != "cluster" && cfg.topology != "replicated" {
+		return config{}, errors.New("LOGVAULT_ARCHIVE_TOPOLOGY must be cluster or replicated")
 	}
 	rawLeaderElection := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_LEADER_ELECTION"))
 	if rawLeaderElection != "" {
@@ -378,11 +380,18 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if cfg.leaderLeaseID == "" {
 		cfg.leaderLeaseID = archiveLeaderLeaseID
 	}
-	if cfg.topology == "instances" {
-		instanceID := withIdentitySuffix(cfg.namespace, cfg.leaseHolder)
-		cfg.region = withIdentitySuffix(cfg.region, instanceID)
-		cfg.source = withIdentitySuffix(cfg.source, instanceID)
-		cfg.leaderLeaseID = withIdentitySuffix(cfg.leaderLeaseID, instanceID)
+	if cfg.topology == "cluster" {
+		cfg.clusterName = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_CLUSTER_NAME"))
+		cfg.storageID = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STORAGE_ID"))
+		if cfg.storageID == "" {
+			cfg.storageID = cfg.leaseHolder
+		}
+		if cfg.clusterName == "" || cfg.storageID == "" {
+			return config{}, errors.New("cluster topology requires LOGVAULT_ARCHIVE_CLUSTER_NAME and POD_NAME or LOGVAULT_ARCHIVE_STORAGE_ID")
+		}
+		identityID := withIdentitySuffix(cfg.clusterName, cfg.storageID)
+		cfg.source = withIdentitySuffix(cfg.source, identityID)
+		cfg.leaderLeaseID = withIdentitySuffix(cfg.leaderLeaseID, identityID)
 	}
 	cfg.alertWebhook = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"))
 	cfg.alertToken = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"))

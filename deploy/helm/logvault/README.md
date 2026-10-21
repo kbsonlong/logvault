@@ -13,13 +13,13 @@ leader schedules catch-up through
 `N-1`; data written later into that store is picked up by the next run. The
 VictoriaLogs timezone and archive partition timezone must match.
 
-`archive.topology` controls archive identity. `cluster` (the chart default)
-means one logical archive stream: Archive replicas share one Lease, region,
-and source ID. `instances` gives every StatefulSet Pod a suffixed Lease,
-region, and source ID, so each single-node store is archived separately. The
-`cluster` mode currently elects one local snapshot source; it does not yet
-coordinate snapshots across the storage nodes of a distributed VictoriaLogs
-cluster.
+`archive.topology` describes the VictoriaLogs data layout. `replicated` is the
+default for independent single-node stores that receive the same logs: all
+Archive containers share one Lease and one archive identity, so one healthy
+copy is archived. `cluster` is for a distributed VictoriaLogs cluster: each
+`vlstorage` Pod gets a Lease and archive partition scoped to the configured
+cluster name and its stable storage identity. This archives every shard; the
+S3 keys group those shards under the same cluster prefix.
 
 ## Prerequisites
 
@@ -115,10 +115,12 @@ kubectl -n logvault port-forward service/logvault-minio 9000:9000 9001:9001
 ```
 
 The MinIO console is at `http://127.0.0.1:9001`. Check that the archive bucket
-contains a `region=<region>/partition=<date>/attempt=<id>/` prefix and that the
-state bucket contains the committed partition state. The archive sidecar exposes Prometheus
-metrics through `logvault-archive-metrics:9464`; this chart does not create a
-ServiceMonitor.
+contains a `region=<region>/partition=<date>/attempt=<id>/` prefix in
+`replicated` mode, or a
+`region=<region>/cluster=<name>/storage=<id>/partition=<date>/attempt=<id>/`
+prefix in `cluster` mode. The state bucket contains one committed state per
+archive partition. The archive sidecar exposes Prometheus metrics through
+`logvault-archive-metrics:9464`; this chart does not create a ServiceMonitor.
 
 ## Configuration and external S3
 
@@ -126,8 +128,9 @@ Important values:
 
 | Value | Meaning |
 | --- | --- |
-| `archive.topology` | `cluster` for one shared archive stream, or `instances` to archive each single-node Pod separately |
-| `victoriaLogs.replicas` | Number of single-node stores; each has its own PVC, while Archive replicas share one leader Lease and archive region |
+| `archive.topology` | `replicated` for identical independent copies, or `cluster` to archive every distributed `vlstorage` member |
+| `archive.clusterName` | Stable logical cluster name used to group per-storage cluster archives; defaults to the Helm release name |
+| `victoriaLogs.replicas` | Number of single-node stores in the bundled example; each has its own PVC, while Archive replicas share one leader Lease in `replicated` mode |
 | `archive.startDate` | Required oldest UTC partition to include in catch-up |
 | `archive.scheduleUTC` | Daily schedule in UTC; defaults to `02:00` |
 | `archive.timezone` / `victoriaLogs.timezone` | Must be identical; defaults to `UTC` |

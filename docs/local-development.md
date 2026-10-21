@@ -83,13 +83,14 @@ rtk go run ./cmd/logvault archive --schedule
 
 ## 5. Kubernetes Archive 容器
 
-把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。Kind chart 中三个 Vector sink 将日志分别写入三个单机 VictoriaLogs；`LOGVAULT_ARCHIVE_TOPOLOGY=cluster` 让 Archive 使用共享身份并只提交一份逻辑归档。`instances` 模式则给每个 Pod 派生独立 region、source ID 和 Lease，分别归档每个单机存储。Vector sink 之间不是事务性复制，leader 切换时可能从另一个本地副本继续；需监控各 sink 的失败和积压。这里的 `cluster` 当前只选一个本地快照源，尚未实现真正 VictoriaLogs 分布式集群的全节点一致性快照。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
+把 Archive 容器放到每个 VictoriaLogs storage Pod 内，与 VictoriaLogs 共享快照 PVC。Kind chart 中三个 Vector sink 将日志分别写入三个独立单机 VictoriaLogs；使用 `LOGVAULT_ARCHIVE_TOPOLOGY=replicated` 时，三个 Archive 共用 Lease，只归档一个健康副本。分布式 VictoriaLogs 集群使用 `LOGVAULT_ARCHIVE_TOPOLOGY=cluster`，并设置稳定的 `LOGVAULT_ARCHIVE_CLUSTER_NAME`；每个 storage Pod 以自身 `POD_NAME` 作为成员身份，获取独立 Lease、归档自己的 shard，S3 对象按 cluster/storage 分层。Vector sink 之间不是事务性复制，leader 切换时可能从另一个本地副本继续；需监控各 sink 的失败和积压。Lease 权限样例为 `deploy/archive-worker-rbac.yaml`。
 
 Archive 需挂载 VictoriaLogs 实际快照目录，并配置以下主要值：
 
 ```text
 LOGVAULT_ARCHIVE_LEADER_ELECTION=true
-LOGVAULT_ARCHIVE_TOPOLOGY=cluster # cluster 或 instances
+LOGVAULT_ARCHIVE_TOPOLOGY=replicated # replicated 或 cluster
+# cluster 模式时还要设置：LOGVAULT_ARCHIVE_CLUSTER_NAME=prod-vl
 LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<同一归档拓扑候选副本共享的基名>
 LOGVAULT_SNAPSHOT_ROOT=<共享 PVC 内快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
@@ -133,7 +134,7 @@ LOGVAULT_S3_SECRET_KEY=logvault-local-secret \
 LOGVAULT_ARCHIVE_BUCKET=logvault-archive-local \
 LOGVAULT_STATE_BUCKET=logvault-state-local \
 rtk go run ./cmd/logvault restore \
-  --partition '<archive-region>/YYYYMMDD' \
+  --partition '<partition-id-from-manifest-or-state>' \
   --destination /tmp/logvault-restore-output
 ```
 

@@ -31,10 +31,10 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 	flags := flag.NewFlagSet("logvault restore", flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.Usage = func() {
-		fmt.Fprintln(output, "usage: logvault restore --partition <region>/YYYYMMDD --destination <new-directory>")
+		fmt.Fprintln(output, "usage: logvault restore --partition <partition-id> --destination <new-directory>")
 		flags.PrintDefaults()
 	}
-	partition := flags.String("partition", "", "authoritative partition ID in <region>/YYYYMMDD form")
+	partition := flags.String("partition", "", "authoritative partition ID printed in the archive manifest/state")
 	destination := flags.String("destination", "", "new directory for the verified snapshot files")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -43,7 +43,7 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 		return fmt.Errorf("parse arguments: %w", err)
 	}
 	if flags.NArg() != 0 || strings.TrimSpace(*partition) == "" || strings.TrimSpace(*destination) == "" {
-		return errors.New("usage: logvault restore --partition <region>/YYYYMMDD --destination <new-directory>")
+		return errors.New("usage: logvault restore --partition <partition-id> --destination <new-directory>")
 	}
 	cfg, err := loadConfig(lookupEnv)
 	if err != nil {

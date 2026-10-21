@@ -62,14 +62,16 @@ func TestParseConfigArchiveLeaderElection(t *testing.T) {
 	if !cfg.leaderElection || !cfg.schedule || cfg.leaderLeaseID != archiveLeaderLeaseID {
 		t.Fatalf("unexpected leader scheduler config: %+v", cfg)
 	}
-	if cfg.topology != "cluster" || cfg.region != "us-east-1" || cfg.source != "vl-prod-a" {
-		t.Fatalf("unexpected cluster archive identity: %+v", cfg)
+	if cfg.topology != "replicated" || cfg.region != "us-east-1" || cfg.source != "vl-prod-a" || cfg.clusterName != "" {
+		t.Fatalf("unexpected replicated archive identity: %+v", cfg)
 	}
-	env["LOGVAULT_ARCHIVE_TOPOLOGY"] = "instances"
+	env["LOGVAULT_ARCHIVE_TOPOLOGY"] = "cluster"
+	env["LOGVAULT_ARCHIVE_CLUSTER_NAME"] = "vl-prod"
+	env["LOGVAULT_ARCHIVE_STORAGE_ID"] = "vlstorage-1"
 	env["POD_NAME"] = "vlstorage-1"
 	env["LOGVAULT_ARCHIVE_LEADER_LEASE_ID"] = "logvault-archive-leader"
 	cfg, err = parseWithEnv(env, "--schedule")
-	if err != nil || cfg.topology != "instances" || cfg.leaderLeaseID != "logvault-archive-leader-logvault-vlstorage-1" || cfg.region != "us-east-1-logvault-vlstorage-1" || cfg.source != "vl-prod-a-logvault-vlstorage-1" {
+	if err != nil || cfg.topology != "cluster" || cfg.leaderLeaseID != "logvault-archive-leader-vl-prod-vlstorage-1" || cfg.region != "us-east-1" || cfg.source != "vl-prod-a-vl-prod-vlstorage-1" || cfg.clusterName != "vl-prod" || cfg.storageID != "vlstorage-1" {
 		t.Fatalf("parse per-storage archive identity: config=%+v error=%v", cfg, err)
 	}
 
@@ -77,7 +79,7 @@ func TestParseConfigArchiveLeaderElection(t *testing.T) {
 
 func TestParseConfigRejectsUnknownArchiveTopology(t *testing.T) {
 	env := testEnv()
-	env["LOGVAULT_ARCHIVE_TOPOLOGY"] = "replicated"
+	env["LOGVAULT_ARCHIVE_TOPOLOGY"] = "instances"
 	if _, err := parseWithEnv(env, "--partition", "20240229"); err == nil || !strings.Contains(err.Error(), "LOGVAULT_ARCHIVE_TOPOLOGY") {
 		t.Fatalf("invalid topology error = %v, want topology validation error", err)
 	}

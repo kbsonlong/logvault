@@ -44,6 +44,8 @@ type State struct {
 	SchemaVersion        int                            `json:"schema_version"`
 	PartitionID          string                         `json:"partition_id"`
 	Region               string                         `json:"region"`
+	ClusterName          string                         `json:"cluster_name,omitempty"`
+	StorageID            string                         `json:"storage_id,omitempty"`
 	PartitionDate        string                         `json:"partition_date"`
 	ObjectPrefix         string                         `json:"object_prefix,omitempty"`
 	Status               Status                         `json:"status"`
@@ -127,6 +129,8 @@ type Manifest struct {
 	SchemaVersion     int         `json:"schema_version"`
 	Project           string      `json:"project"`
 	Region            string      `json:"region"`
+	ClusterName       string      `json:"cluster_name,omitempty"`
+	StorageID         string      `json:"storage_id,omitempty"`
 	Partition         string      `json:"partition"`
 	PartitionID       string      `json:"partition_id"`
 	SourceInstance    string      `json:"source_instance"`
