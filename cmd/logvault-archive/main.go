@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"logvault/internal/alert"
 	"logvault/internal/archive"
 	"logvault/internal/kubelease"
 	"logvault/internal/ledgerhttp"
@@ -48,6 +49,8 @@ type config struct {
 	leaseHolder   string
 	ledgerURL     string
 	ledgerToken   string
+	alertWebhook  string
+	alertToken    string
 }
 
 func main() {
@@ -105,6 +108,13 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	if err != nil {
 		return errors.New("configure completeness ledger")
 	}
+	var notifier *alert.Webhook
+	if cfg.alertWebhook != "" {
+		notifier, err = alert.NewWebhook(alert.Config{Endpoint: cfg.alertWebhook, BearerToken: cfg.alertToken})
+		if err != nil {
+			return errors.New("configure alert webhook")
+		}
+	}
 	service := archive.Service{
 		Config: archive.Config{
 			Region: cfg.region, SourceInstance: cfg.source,
@@ -118,8 +128,13 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		scheduler := archive.Scheduler{
 			Archiver: &service, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
 			RetryAttempts: cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
-			OnFailure: func(partitionDate string, _ int) {
+			OnFailure: func(partitionDate string, attempts int) {
 				fmt.Fprintf(os.Stderr, "logvault-archive: scheduled partition %s exhausted retries\n", partitionDate)
+				if notifier != nil {
+					if err := notifier.NotifyFailure(ctx, alert.FailureEvent{PartitionDate: partitionDate, Attempts: attempts}); err != nil {
+						fmt.Fprintln(os.Stderr, "logvault-archive: alert webhook notification failed")
+					}
+				}
 			},
 		}
 		return scheduler.Run(ctx)
@@ -254,6 +269,16 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	if cfg.ledgerToken, err = get("LOGVAULT_LEDGER_BEARER_TOKEN"); err != nil {
 		return config{}, err
+	}
+	cfg.alertWebhook = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"))
+	cfg.alertToken = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"))
+	if cfg.alertWebhook == "" && cfg.alertToken != "" {
+		return config{}, errors.New("alert webhook bearer token requires an alert webhook URL")
+	}
+	if cfg.alertWebhook != "" {
+		if _, err := alert.NewWebhook(alert.Config{Endpoint: cfg.alertWebhook, BearerToken: cfg.alertToken}); err != nil {
+			return config{}, errors.New("invalid alert webhook configuration")
+		}
 	}
 	cfg.partitionDate = *partition
 	return cfg, nil

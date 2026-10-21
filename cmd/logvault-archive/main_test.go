@@ -98,6 +98,37 @@ func TestParseConfigOptionalValues(t *testing.T) {
 	}
 }
 
+func TestParseConfigOptionalAlertWebhook(t *testing.T) {
+	env := testEnv()
+	cfg, err := parseWithEnv(env, "--partition=20240101")
+	if err != nil {
+		t.Fatalf("parse config without alert webhook: %v", err)
+	}
+	if cfg.alertWebhook != "" || cfg.alertToken != "" {
+		t.Fatalf("alert webhook should be disabled by default: %+v", cfg)
+	}
+
+	env["LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"] = "https://hooks.example/archive"
+	env["LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"] = "alert-token"
+	cfg, err = parseWithEnv(env, "--partition=20240101")
+	if err != nil || cfg.alertWebhook != env["LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"] || cfg.alertToken != "alert-token" {
+		t.Fatalf("parse alert webhook config: config=%+v error=%v", cfg, err)
+	}
+
+	for _, change := range []func(map[string]string){
+		func(values map[string]string) {
+			values["LOGVAULT_ARCHIVE_ALERT_WEBHOOK_URL"] = "http://hooks.example/archive"
+		},
+		func(values map[string]string) { values["LOGVAULT_ARCHIVE_ALERT_BEARER_TOKEN"] = "orphan-token" },
+	} {
+		values := testEnv()
+		change(values)
+		if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
+			t.Fatal("parseConfig accepted invalid alert webhook configuration")
+		}
+	}
+}
+
 func TestParseConfigScheduleMode(t *testing.T) {
 	env := testEnv()
 	env["LOGVAULT_ARCHIVE_START_DATE"] = "20261001"
