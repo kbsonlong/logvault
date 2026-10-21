@@ -1,0 +1,67 @@
+# Vector 0.39.0 DaemonSet configuration example.
+# Mount /var/log/containers read-only and persist /var/lib/vector on node-local
+# storage. Replace both VictoriaLogs endpoints for the target Region.
+data_dir = "/var/lib/vector"
+
+[acknowledgements]
+enabled = true
+
+[sources.kubernetes_container_files]
+type = "file"
+include = ["/var/log/containers/*.log"]
+read_from = "beginning"
+ignore_checkpoints = false
+file_key = "file"
+offset_key = "offset"
+host_key = "host"
+fingerprint.strategy = "device_and_inode"
+
+[transforms.parse_cri_and_container_path]
+type = "remap"
+inputs = ["kubernetes_container_files"]
+source = '''
+# Keep unrecognized lines unchanged so parser mismatches do not drop input.
+cri, cri_err = parse_regex(.message, r'^(?P<cri_timestamp>\S+) (?P<cri_stream>stdout|stderr) (?P<cri_flag>[FP]) (?P<cri_message>.*)$')
+if cri_err == null {
+  .timestamp = parse_timestamp!(cri.cri_timestamp, format: "%+")
+  .message = cri.cri_message
+  .cri_stream = cri.cri_stream
+  .cri_flag = cri.cri_flag
+}
+
+# /var/log/containers symlinks encode pod, namespace, container and runtime ID.
+# This does not retrieve labels, annotations, owner references, or other API data.
+container, path_err = parse_regex(.file, r'/[^/]+/(?P<pod>[^_]+)_(?P<namespace>[^_]+)_(?P<container>.+)-(?P<container_id>[0-9a-f]{64})\.log$')
+if path_err == null {
+  .kubernetes.pod_name = container.pod
+  .kubernetes.pod_namespace = container.namespace
+  .kubernetes.container_name = container.container
+  .kubernetes.container_id = container.container_id
+}
+'''
+
+[sinks.victorialogs_a]
+type = "elasticsearch"
+inputs = ["parse_cri_and_container_path"]
+endpoints = ["${VICTORIALOGS_A_ENDPOINT}"]
+mode = "bulk"
+bulk.index = "kubernetes-logs"
+[sinks.victorialogs_a.acknowledgements]
+enabled = true
+[sinks.victorialogs_a.buffer]
+type = "disk"
+max_size = 1073741824
+when_full = "block"
+
+[sinks.victorialogs_b]
+type = "elasticsearch"
+inputs = ["parse_cri_and_container_path"]
+endpoints = ["${VICTORIALOGS_B_ENDPOINT}"]
+mode = "bulk"
+bulk.index = "kubernetes-logs"
+[sinks.victorialogs_b.acknowledgements]
+enabled = true
+[sinks.victorialogs_b.buffer]
+type = "disk"
+max_size = 1073741824
+when_full = "block"
