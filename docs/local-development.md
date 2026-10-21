@@ -42,7 +42,15 @@ rtk docker run --rm --network logvault_default --entrypoint /bin/sh \
 
 ## Run S3 integration tests
 
-Run the tagged S3 and archive state-store integration tests with the local endpoint and test credentials:
+To start and initialize the Compose MinIO service and run all tagged S3/archive integration tests in one step:
+
+```sh
+rtk proxy bash scripts/test-minio-integration.sh
+```
+
+The harness reuses the Compose MinIO service when it is already running, keeps its container and persistent volume by default, and refuses to initialize a healthy MinIO endpoint that is not owned by this Compose project. Pass `--down-after` to stop the Compose services after the tests; the volume remains intact.
+
+You can also run the tagged S3 and archive state-store integration tests directly after the manual setup above:
 
 ```sh
 LOGVAULT_MINIO_ENDPOINT=http://localhost:9000 \
@@ -51,10 +59,25 @@ LOGVAULT_MINIO_SECRET_KEY=logvault-local-secret \
 LOGVAULT_MINIO_BUCKET=logvault-archive-local \
 LOGVAULT_MINIO_STATE_BUCKET=logvault-state-local \
 LOGVAULT_MINIO_REGION=us-east-1 \
-rtk test go test -tags=integration ./internal/s3store/... ./internal/archive/...
+rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... -count=1
 ```
 
 The tests create uniquely prefixed objects and verify exact version reads, SHA-256, COMPLIANCE retention, conditional create, multipart part recovery, and state-store ETag CAS. Because the archive bucket uses Compliance retention, test objects cannot be deleted early through the application identity; use unique keys and let the local volume expire or remove the local stack when the test data is no longer needed. Archive state must use the separate `logvault-state-local` bucket with conditional `PutObject` writes; never point `S3StateStore` at the Object Lock archive bucket.
+
+## Run the scheduled worker mode
+
+`cmd/logvault-archive --schedule` runs inside the VictoriaLogs worker process so it can read the snapshot files from the same mounted PVC. It performs a catch-up sweep at startup, then scans daily at the configured UTC wall-clock time. It only archives partitions whose end time is at least 48 hours old. Set the first date to scan and tune retries with:
+
+```sh
+LOGVAULT_ARCHIVE_START_DATE=20261001 \
+LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00 \
+LOGVAULT_ARCHIVE_RETRY_ATTEMPTS=3 \
+LOGVAULT_ARCHIVE_RETRY_BASE=1s \
+LOGVAULT_ARCHIVE_RETRY_MAX=1m \
+rtk go run ./cmd/logvault-archive --schedule
+```
+
+The worker still requires the Kubernetes Lease, ledger proof API, VictoriaLogs snapshot directory, separate archive/state buckets, and their credentials described by `cmd/logvault-archive`. `LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND` optionally limits uploads for this process's S3 Store. SIGTERM and SIGINT cancel current work and stop the scheduler. Each daily sweep rescans from `LOGVAULT_ARCHIVE_START_DATE`; already committed dates are skipped by the archive state, while exhausted retries are written to stderr and retried on the next sweep. This process mode has no alert integration or A/B source priority/health failover policy and is not a complete production Controller deployment.
 
 ## Download and verify a committed archive
 
