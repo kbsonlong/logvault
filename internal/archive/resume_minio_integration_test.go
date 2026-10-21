@@ -156,6 +156,14 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 			if !bytes.Equal(got, payload) || dataRef.Size != int64(len(payload)) {
 				t.Fatalf("committed object differs from test payload: size=%d ref=%d", len(got), dataRef.Size)
 			}
+			head, err := archiveStore.HeadVersion(ctx, dataKey, dataRef.VersionID)
+			if err != nil {
+				t.Fatalf("head exact recovered data version: %v", err)
+			}
+			minimumRetention := partitionEnd(partitionDate).Add(366 * 24 * time.Hour)
+			if head.RetentionMode != "COMPLIANCE" || head.VersionID != dataRef.VersionID || head.ContentLength != int64(len(payload)) || head.RetainUntil.Before(minimumRetention) {
+				t.Fatalf("recovered data version lacks expected Object Lock: version=%q size=%d mode=%q retain_until=%s want at least %s", head.VersionID, head.ContentLength, head.RetentionMode, head.RetainUntil, minimumRetention)
+			}
 
 			persisted, _, err := (S3StateStore{Store: stateStore}).Load(ctx, second.PartitionID)
 			if err != nil {

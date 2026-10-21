@@ -410,6 +410,29 @@ func (s *Store) Get(ctx context.Context, key, versionID string) (io.ReadCloser, 
 	return output.Body, objectRefFromGet(s.bucket, key, output), nil
 }
 
+// HeadVersion inspects an exact immutable object version and returns its
+// checksum metadata and Object Lock retention attributes.
+func (s *Store) HeadVersion(ctx context.Context, key, versionID string) (ObjectRef, error) {
+	if err := validateKey(key); err != nil {
+		return ObjectRef{}, err
+	}
+	if strings.TrimSpace(versionID) == "" {
+		return ObjectRef{}, errors.New("s3 object version ID is required")
+	}
+	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(s.bucket), Key: aws.String(key),
+		VersionId: aws.String(versionID), ChecksumMode: types.ChecksumModeEnabled,
+	})
+	if err != nil {
+		return ObjectRef{}, fmt.Errorf("head exact s3 object version %q: %w", key, err)
+	}
+	ref := objectRefFromHead(s.bucket, key, out)
+	if ref.VersionID != versionID {
+		return ObjectRef{}, errors.New("S3 returned a different object version than requested")
+	}
+	return ref, nil
+}
+
 func validateKey(key string) error {
 	if key == "" || strings.TrimSpace(key) != key {
 		return errors.New("s3 object key is required and must not have surrounding whitespace")

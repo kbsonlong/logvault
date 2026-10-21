@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"logvault/internal/s3store"
@@ -35,6 +36,26 @@ func (s S3Objects) Get(ctx context.Context, key, versionID string) (io.ReadClose
 		return nil, ObjectRef{}, err
 	}
 	return body, archiveObjectRef(ref, "", ref.RetainUntil), nil
+}
+
+func (s S3Objects) VerifyCompletedMultipartObject(ctx context.Context, object ObjectRef, size int64, sha256Hex string, retainUntil time.Time) error {
+	if object.VersionID == "" {
+		return errors.New("completed multipart object has no version ID")
+	}
+	actual, err := s.Store.HeadVersion(ctx, object.Key, object.VersionID)
+	if err != nil {
+		return err
+	}
+	if actual.VersionID != object.VersionID || actual.ContentLength != size {
+		return errors.New("completed multipart object version or size does not match checkpoint")
+	}
+	if !strings.EqualFold(actual.SourceSHA256Hex, sha256Hex) {
+		return errors.New("completed multipart object SHA-256 metadata does not match checkpoint")
+	}
+	if actual.RetentionMode != "COMPLIANCE" || actual.RetainUntil.Before(retainUntil) {
+		return errors.New("completed multipart object is missing the requested COMPLIANCE retention")
+	}
+	return nil
 }
 
 func (s S3Objects) BeginMultipart(ctx context.Context, checkpoint MultipartCheckpoint) (MultipartCheckpoint, error) {

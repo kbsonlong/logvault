@@ -494,6 +494,13 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 					return ObjectRef{}, errors.Join(copyErr, closeErr)
 				}
 				if actualSize == size && hex.EncodeToString(actualHash.Sum(nil)) == digest {
+					verifier, ok := s.Objects.(CompletedMultipartObjectVerifier)
+					if !ok {
+						return ObjectRef{}, errors.New("object store cannot verify completed multipart object retention")
+					}
+					if verifyErr := verifier.VerifyCompletedMultipartObject(ctx, ref, size, digest, checkpoint.RetainUntil); verifyErr != nil {
+						return ObjectRef{}, fmt.Errorf("verify recovered multipart object retention: %w", verifyErr)
+					}
 					delete(state.Uploads, checkpointKey)
 					if _, persistErr := s.persistState(ctx, state, etag); persistErr != nil {
 						state.Uploads[checkpointKey] = checkpoint

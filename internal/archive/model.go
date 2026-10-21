@@ -174,6 +174,13 @@ type ResumableObjectStore interface {
 	CompleteMultipart(ctx context.Context, checkpoint MultipartCheckpoint) (ObjectRef, error)
 }
 
+// CompletedMultipartObjectVerifier confirms that an object discovered after a
+// lost MPU is the exact completed version with the requested size, digest, and
+// retention before its durable upload checkpoint is cleared.
+type CompletedMultipartObjectVerifier interface {
+	VerifyCompletedMultipartObject(ctx context.Context, object ObjectRef, size int64, sha256Hex string, retainUntil time.Time) error
+}
+
 // MultipartAborter is an optional capability for releasing abandoned uploads.
 // A source switch with outstanding checkpoints fails closed if this capability
 // is unavailable or an abort cannot be confirmed.

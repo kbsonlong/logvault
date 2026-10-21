@@ -216,6 +216,26 @@ func TestGetAndHeadUseRequestedVersion(t *testing.T) {
 	}
 }
 
+func TestHeadVersionUsesExactVersionAndReturnsRetention(t *testing.T) {
+	deadline := time.Now().UTC().Add(400 * 24 * time.Hour).Truncate(time.Second)
+	fake := &fakeAPI{multipartHeadOut: &s3.HeadObjectOutput{
+		VersionId: aws.String("v-exact"), ContentLength: aws.Int64(17),
+		Metadata:       map[string]string{"logvault-sha256": strings.Repeat("a", 64)},
+		ObjectLockMode: types.ObjectLockModeCompliance, ObjectLockRetainUntilDate: aws.Time(deadline),
+	}}
+	store := newWithAPI(fake, Config{Bucket: "archive", Region: "us-east-1"})
+	ref, err := store.HeadVersion(context.Background(), "archive/object", "v-exact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToString(fake.headInput.VersionId) != "v-exact" || fake.headInput.ChecksumMode != types.ChecksumModeEnabled {
+		t.Fatalf("HEAD did not request the exact version/checksum metadata: %+v", fake.headInput)
+	}
+	if ref.VersionID != "v-exact" || ref.ContentLength != 17 || ref.RetentionMode != "COMPLIANCE" || !ref.RetainUntil.Equal(deadline) || ref.SourceSHA256Hex != strings.Repeat("a", 64) {
+		t.Fatalf("unexpected exact-version metadata: %+v", ref)
+	}
+}
+
 type apiCodeError string
 
 func (e apiCodeError) Error() string     { return string(e) }

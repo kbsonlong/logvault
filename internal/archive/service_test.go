@@ -278,6 +278,13 @@ func TestArchiveRetainsMultipartCheckpointWhenCompletionStateCASFails(t *testing
 	if len(objects.completed) != 1 {
 		t.Fatalf("completed objects = %v, want one completed data object", objects.completed)
 	}
+	verificationFailure := errors.New("injected completed-object retention verification failure")
+	objects.verifyErr = verificationFailure
+	blocked, err := service.Archive(context.Background(), "20261019")
+	if !errors.Is(err, verificationFailure) || len(blocked.Uploads) != 1 || blocked.Status != StatusFailed {
+		t.Fatalf("failed retention verification cleared the durable checkpoint: state=%+v err=%v", blocked, err)
+	}
+	objects.verifyErr = nil
 
 	second, err := service.Archive(context.Background(), "20261019")
 	if err != nil {
@@ -608,6 +615,7 @@ type testMultipartStore struct {
 	failPartNumber int32
 	failedOnce     bool
 	completed      []string
+	verifyErr      error
 	onComplete     func()
 	abortErr       error
 	aborted        []string
@@ -693,6 +701,16 @@ func (s *testMultipartStore) CompleteMultipart(_ context.Context, checkpoint Mul
 		s.onComplete()
 	}
 	return ref, nil
+}
+
+func (s *testMultipartStore) VerifyCompletedMultipartObject(_ context.Context, object ObjectRef, size int64, sha256Hex string, retainUntil time.Time) error {
+	if s.verifyErr != nil {
+		return s.verifyErr
+	}
+	if object.VersionID == "" || object.Size != size || object.SHA256 != sha256Hex || object.RetainUntil.Before(retainUntil) {
+		return errors.New("test completed object metadata mismatch")
+	}
+	return nil
 }
 
 func (s *testMultipartStore) AbortMultipart(_ context.Context, checkpoint MultipartCheckpoint) error {
