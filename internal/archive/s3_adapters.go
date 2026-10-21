@@ -84,6 +84,14 @@ func (s S3Objects) CompleteMultipart(ctx context.Context, checkpoint MultipartCh
 	return archiveObjectRef(ref, checkpoint.SHA256, checkpoint.RetainUntil), nil
 }
 
+func (s S3Objects) AbortMultipart(ctx context.Context, checkpoint MultipartCheckpoint) error {
+	err := s.Store.AbortMultipart(ctx, s3MultipartCheckpoint(checkpoint))
+	if errors.Is(err, s3store.ErrUploadNotFound) {
+		return nil
+	}
+	return err
+}
+
 func s3MultipartCheckpoint(checkpoint MultipartCheckpoint) s3store.MultipartCheckpoint {
 	parts := make([]s3store.MultipartPart, 0, len(checkpoint.Parts))
 	for _, part := range checkpoint.Parts {

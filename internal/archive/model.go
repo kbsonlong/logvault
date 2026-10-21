@@ -41,20 +41,35 @@ const (
 // State is the durable per-partition record. CAS must be implemented by the
 // state store; a Lease alone is not a commit fence.
 type State struct {
-	SchemaVersion       int                            `json:"schema_version"`
-	PartitionID         string                         `json:"partition_id"`
-	Region              string                         `json:"region"`
-	PartitionDate       string                         `json:"partition_date"`
-	Status              Status                         `json:"status"`
-	ActiveAttemptID     string                         `json:"active_attempt_id,omitempty"`
-	FencingToken        int64                          `json:"fencing_token"`
-	CommittedGeneration int64                          `json:"committed_generation"`
-	Committed           *CommitRef                     `json:"committed,omitempty"`
-	PendingCommit       *CommitRef                     `json:"pending_commit,omitempty"`
-	Uploads             map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
-	SnapshotPaths       []string                       `json:"snapshot_paths,omitempty"`
-	CleanupStatus       CleanupStatus                  `json:"cleanup_status,omitempty"`
-	UpdatedAt           time.Time                      `json:"updated_at"`
+	SchemaVersion        int                            `json:"schema_version"`
+	PartitionID          string                         `json:"partition_id"`
+	Region               string                         `json:"region"`
+	PartitionDate        string                         `json:"partition_date"`
+	Status               Status                         `json:"status"`
+	ActiveAttemptID      string                         `json:"active_attempt_id,omitempty"`
+	ActiveSourceInstance string                         `json:"active_source_instance,omitempty"`
+	FencingToken         int64                          `json:"fencing_token"`
+	CommittedGeneration  int64                          `json:"committed_generation"`
+	Committed            *CommitRef                     `json:"committed,omitempty"`
+	PendingCommit        *CommitRef                     `json:"pending_commit,omitempty"`
+	Uploads              map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
+	SnapshotPaths        []string                       `json:"snapshot_paths,omitempty"`
+	AttemptObjects       []ObjectRef                    `json:"attempt_objects,omitempty"`
+	SupersededAttempts   []SupersededAttempt            `json:"superseded_attempts,omitempty"`
+	CleanupStatus        CleanupStatus                  `json:"cleanup_status,omitempty"`
+	UpdatedAt            time.Time                      `json:"updated_at"`
+}
+
+// SupersededAttempt retains the durable provenance of an abandoned source
+// attempt. Completed immutable objects remain referenced; unfinished MPUs are
+// aborted before a replacement source is allowed to create a snapshot.
+type SupersededAttempt struct {
+	AttemptID                string                         `json:"attempt_id,omitempty"`
+	SourceInstance           string                         `json:"source_instance,omitempty"`
+	SnapshotPaths            []string                       `json:"snapshot_paths,omitempty"`
+	Uploads                  map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
+	Objects                  []ObjectRef                    `json:"objects,omitempty"`
+	MultipartCleanupComplete bool                           `json:"multipart_cleanup_complete,omitempty"`
 }
 
 type CommitRef struct {
@@ -156,6 +171,13 @@ type ResumableObjectStore interface {
 	ListMultipartParts(ctx context.Context, checkpoint MultipartCheckpoint) (MultipartCheckpoint, error)
 	UploadMultipartPart(ctx context.Context, checkpoint MultipartCheckpoint, number int32, body io.Reader, size int64) (MultipartPart, error)
 	CompleteMultipart(ctx context.Context, checkpoint MultipartCheckpoint) (ObjectRef, error)
+}
+
+// MultipartAborter is an optional capability for releasing abandoned uploads.
+// A source switch with outstanding checkpoints fails closed if this capability
+// is unavailable or an abort cannot be confirmed.
+type MultipartAborter interface {
+	AbortMultipart(ctx context.Context, checkpoint MultipartCheckpoint) error
 }
 
 type SnapshotSource interface {

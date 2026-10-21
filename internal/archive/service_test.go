@@ -196,8 +196,125 @@ func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	if len(objects.completed) != 1 || objects.completed[0] != prior.Key {
 		t.Fatalf("completed keys = %v, want original resumable key %q", objects.completed, prior.Key)
 	}
+	if second.ActiveSourceInstance != "victoria-logs-a" {
+		t.Fatalf("resumed attempt source = %q, want victoria-logs-a", second.ActiveSourceInstance)
+	}
 	if !strings.Contains(prior.Key, "/attempt="+second.Committed.AttemptID+"/data/") {
 		t.Fatalf("resumed data key %q is outside committed attempt %q", prior.Key, second.Committed.AttemptID)
+	}
+}
+
+func TestArchiveSourceSwitchSupersedesAttemptAndAbortsBeforeSnapshot(t *testing.T) {
+	rootA, rootB := t.TempDir(), t.TempDir()
+	sourceA := &testSnapshotSource{root: rootA, content: bytes.Repeat([]byte("a"), int(minS3UploadPartSize)+1)}
+	sourceB := &testSnapshotSource{root: rootB}
+	states := newTestStateStore()
+	objects := newTestMultipartStore()
+	objects.failPartNumber = 2
+	serviceA := testService(rootA, sourceA, states, objects)
+	serviceA.Config.UploadPartSize = minS3UploadPartSize
+	first, err := serviceA.Archive(context.Background(), "20261019")
+	if err == nil || len(first.Uploads) != 1 || len(first.SnapshotPaths) != 1 {
+		t.Fatalf("source A attempt did not leave resumable progress: state=%+v err=%v", first, err)
+	}
+	var oldCheckpoint MultipartCheckpoint
+	for _, oldCheckpoint = range first.Uploads {
+		break
+	}
+	oldAttempt := first.ActiveAttemptID
+	objects.onAbort = func(id string) {
+		if id != oldCheckpoint.UploadID || sourceB.created != 0 {
+			t.Errorf("old MPU abort ordering mismatch: id=%q new snapshots=%d", id, sourceB.created)
+		}
+	}
+	serviceB := testService(rootB, sourceB, states, objects)
+	serviceB.Config.SourceInstance = "victoria-logs-b"
+	second, err := serviceB.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ActiveSourceInstance != "victoria-logs-b" || second.ActiveAttemptID == oldAttempt || second.Committed == nil || second.Committed.SourceInstance != "victoria-logs-b" {
+		t.Fatalf("source switch did not start an independent B attempt: %+v", second)
+	}
+	if sourceB.created != 1 || !sourceB.deleted {
+		t.Fatalf("source B snapshot lifecycle: created=%d deleted=%t", sourceB.created, sourceB.deleted)
+	}
+	if len(second.SupersededAttempts) != 1 {
+		t.Fatalf("superseded history = %+v, want one prior attempt", second.SupersededAttempts)
+	}
+	superseded := second.SupersededAttempts[0]
+	if superseded.AttemptID != oldAttempt || superseded.SourceInstance != "victoria-logs-a" || !reflect.DeepEqual(superseded.SnapshotPaths, first.SnapshotPaths) || superseded.Uploads["snapshot-0000/partition.dat"].UploadID != oldCheckpoint.UploadID || !superseded.MultipartCleanupComplete {
+		t.Fatalf("old attempt provenance was not retained: %+v", superseded)
+	}
+	if _, stillActive := second.Uploads["snapshot-0000/partition.dat"]; stillActive {
+		t.Fatal("old multipart checkpoint leaked into the active B attempt")
+	}
+}
+
+func TestArchiveSourceSwitchFailsClosedUntilAbortRetrySucceeds(t *testing.T) {
+	rootA, rootB := t.TempDir(), t.TempDir()
+	sourceA := &testSnapshotSource{root: rootA, content: bytes.Repeat([]byte("a"), int(minS3UploadPartSize)+1)}
+	sourceB := &testSnapshotSource{root: rootB}
+	states := newTestStateStore()
+	objects := newTestMultipartStore()
+	objects.failPartNumber = 2
+	serviceA := testService(rootA, sourceA, states, objects)
+	serviceA.Config.UploadPartSize = minS3UploadPartSize
+	first, err := serviceA.Archive(context.Background(), "20261019")
+	if err == nil || len(first.Uploads) != 1 {
+		t.Fatalf("expected interrupted MPU, state=%+v err=%v", first, err)
+	}
+	oldAttempt := first.ActiveAttemptID
+	serviceB := testService(rootB, sourceB, states, objects)
+	serviceB.Config.SourceInstance = "victoria-logs-b"
+	objects.abortErr = errors.New("injected abort failure")
+	blocked, err := serviceB.Archive(context.Background(), "20261019")
+	if err == nil || sourceB.created != 0 || len(blocked.SnapshotPaths) != 0 || len(blocked.Uploads) != 0 {
+		t.Fatalf("source switch did not fail closed: state=%+v created=%d err=%v", blocked, sourceB.created, err)
+	}
+	newAttempt := blocked.ActiveAttemptID
+	if newAttempt == oldAttempt || len(blocked.SupersededAttempts) != 1 || blocked.SupersededAttempts[0].MultipartCleanupComplete {
+		t.Fatalf("failed cleanup was not durably retained: %+v", blocked)
+	}
+	objects.abortErr = nil
+	completed, err := serviceB.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.ActiveAttemptID != newAttempt || sourceB.created != 1 || !completed.SupersededAttempts[0].MultipartCleanupComplete {
+		t.Fatalf("retry did not clean old MPU and continue the same source attempt: state=%+v created=%d", completed, sourceB.created)
+	}
+}
+
+func TestArchivePendingCommitRecoversWithoutSwitchingSource(t *testing.T) {
+	root := t.TempDir()
+	sourceB := &testSnapshotSource{root: root}
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	partitionID := "us-east-1/20261019"
+	manifest := ObjectRef{Bucket: "test", Key: "manifest", VersionID: "manifest-v1", Size: 1, SHA256: strings.Repeat("a", 64)}
+	pending := &CommitRef{
+		AttemptID: "attempt-from-a", ArchiveGeneration: 1, FencingToken: 4,
+		Manifest: manifest, ManifestSHA256: strings.Repeat("b", 64), SourceInstance: "victoria-logs-a",
+		DecidedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
+	}
+	states.states[partitionID] = State{
+		SchemaVersion: 1, PartitionID: partitionID, Region: "us-east-1", PartitionDate: "20261019",
+		Status: StatusCommitDecided, ActiveAttemptID: pending.AttemptID,
+		ActiveSourceInstance: "victoria-logs-a", FencingToken: 4, PendingCommit: pending,
+	}
+	states.etags[partitionID] = 1
+	serviceB := testService(root, sourceB, states, objects)
+	serviceB.Config.SourceInstance = "victoria-logs-b"
+	got, err := serviceB.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusCommitted || got.Committed == nil || got.Committed.AttemptID != "attempt-from-a" || got.Committed.SourceInstance != "victoria-logs-a" || got.ActiveSourceInstance != "victoria-logs-a" {
+		t.Fatalf("pending commit was changed during recovery: %+v", got)
+	}
+	if sourceB.created != 0 || len(got.SupersededAttempts) != 0 {
+		t.Fatalf("pending commit recovery tried to use source B: snapshots=%d state=%+v", sourceB.created, got)
 	}
 }
 
@@ -235,13 +352,17 @@ func (testLease) Identity() string              { return "test" }
 func (testLease) FenceToken() int64             { return 1 }
 
 type testSnapshotSource struct {
-	root    string
-	created int
-	deleted bool
-	content []byte
+	root     string
+	created  int
+	deleted  bool
+	content  []byte
+	onCreate func()
 }
 
 func (s *testSnapshotSource) CreateSnapshot(context.Context, string) ([]string, error) {
+	if s.onCreate != nil {
+		s.onCreate()
+	}
 	s.created++
 	path := filepath.Join(s.root, fmt.Sprintf("snapshot-%d", s.created))
 	if err := os.MkdirAll(path, 0o700); err != nil {
@@ -301,6 +422,13 @@ func (s *testStateStore) CompareAndSwap(_ context.Context, state State, etag str
 
 func cloneTestState(state State) State {
 	state.SnapshotPaths = append([]string(nil), state.SnapshotPaths...)
+	state.AttemptObjects = append([]ObjectRef(nil), state.AttemptObjects...)
+	state.SupersededAttempts = append([]SupersededAttempt(nil), state.SupersededAttempts...)
+	for i := range state.SupersededAttempts {
+		state.SupersededAttempts[i].SnapshotPaths = append([]string(nil), state.SupersededAttempts[i].SnapshotPaths...)
+		state.SupersededAttempts[i].Objects = append([]ObjectRef(nil), state.SupersededAttempts[i].Objects...)
+		state.SupersededAttempts[i].Uploads = cloneUploadCheckpoints(state.SupersededAttempts[i].Uploads)
+	}
 	if state.Committed != nil {
 		committed := *state.Committed
 		state.Committed = &committed
@@ -378,6 +506,9 @@ type testMultipartStore struct {
 	failPartNumber int32
 	failedOnce     bool
 	completed      []string
+	abortErr       error
+	aborted        []string
+	onAbort        func(string)
 }
 
 func newTestMultipartStore() *testMultipartStore {
@@ -456,4 +587,16 @@ func (s *testMultipartStore) CompleteMultipart(_ context.Context, checkpoint Mul
 	s.completed = append(s.completed, checkpoint.Key)
 	delete(s.parts, checkpoint.UploadID)
 	return ref, nil
+}
+
+func (s *testMultipartStore) AbortMultipart(_ context.Context, checkpoint MultipartCheckpoint) error {
+	if s.onAbort != nil {
+		s.onAbort(checkpoint.UploadID)
+	}
+	if s.abortErr != nil {
+		return s.abortErr
+	}
+	s.aborted = append(s.aborted, checkpoint.UploadID)
+	delete(s.parts, checkpoint.UploadID)
+	return nil
 }

@@ -76,13 +76,34 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 	}()
 	ctx = leaseCtx
 
+	// A durable commit decision always wins over the source selected by this
+	// invocation. Finish that exact attempt before considering source changes.
+	existing, existingETag, loadErr := s.States.Load(ctx, partitionID)
+	if loadErr == nil && existing.PendingCommit != nil {
+		committed, recoverErr := s.recoverCommit(ctx, existing, existingETag)
+		if recoverErr != nil {
+			return committed, recoverErr
+		}
+		if existing.ActiveSourceInstance != s.Config.SourceInstance {
+			return committed, nil
+		}
+		return s.cleanupSnapshots(ctx, committed)
+	}
+	if loadErr != nil && !errors.Is(loadErr, ErrNotFound) {
+		return State{}, loadErr
+	}
+	hasExisting := loadErr == nil
+
 	// A routine retry must not mutate the authoritative committed state just
 	// to discover that this partition is already complete. A pending commit is
 	// different: the next holder must finish that durable decision first.
 	var proof CompletenessProof
 	proofVerified := false
-	if existing, _, loadErr := s.States.Load(ctx, partitionID); loadErr == nil {
+	if hasExisting {
 		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil && !s.Config.AllowReplacement {
+			if existing.ActiveSourceInstance == s.Config.SourceInstance && len(existing.SnapshotPaths) > 0 {
+				_, _ = s.cleanupSnapshots(ctx, existing)
+			}
 			return existing, ErrAlreadyCommitted
 		}
 		if existing.CommittedGeneration > 0 && existing.PendingCommit == nil {
@@ -98,20 +119,14 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 			}
 			proofVerified = true
 		}
-	} else if !errors.Is(loadErr, ErrNotFound) {
-		return State{}, loadErr
 	}
 
-	state, etag, attemptID, err := s.loadOrCreate(ctx, partitionID, partitionDate, attemptID, lease.FenceToken())
+	state, etag, attemptID, err := s.loadOrCreate(ctx, partitionID, partitionDate, attemptID, lease.FenceToken(), s.Config.SourceInstance)
 	if err != nil {
 		return State{}, err
 	}
-	if state.PendingCommit != nil {
-		committed, recoverErr := s.recoverCommit(ctx, state, etag)
-		if recoverErr != nil {
-			return committed, recoverErr
-		}
-		return s.cleanupSnapshots(ctx, committed)
+	if err := s.cleanupSupersededUploads(ctx, &state, &etag); err != nil {
+		return state, fmt.Errorf("clean superseded source uploads: %w", err)
 	}
 	if state.CommittedGeneration > 0 && !s.Config.AllowReplacement {
 		return State{}, ErrAlreadyCommitted
@@ -182,6 +197,11 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 				Key: ref.Key, Size: ref.Size, SHA256: ref.SHA256,
 				VersionID: ref.VersionID, RetainUntil: ref.RetainUntil,
 			})
+			state.AttemptObjects = appendObjectRef(state.AttemptObjects, ref)
+			etag, err = s.persistState(ctx, &state, &etag)
+			if err != nil {
+				return State{}, fmt.Errorf("record completed attempt object: %w", err)
+			}
 		}
 	}
 	sort.Slice(manifest.Files, func(i, j int) bool { return manifest.Files[i].Key < manifest.Files[j].Key })
@@ -448,33 +468,35 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 			return ObjectRef{}, fmt.Errorf("persist multipart upload ID: %w", err)
 		}
 	} else {
-		var err error
-		checkpoint, err = store.ListMultipartParts(ctx, checkpoint)
+		listed, err := store.ListMultipartParts(ctx, checkpoint)
 		if errors.Is(err, ErrMultipartUploadNotFound) {
 			// A crash may happen after S3 completes the MPU but before the state
 			// CAS removes its checkpoint. Accept only the exact expected object.
 			body, ref, getErr := s.Objects.Get(ctx, checkpoint.Key, "")
 			if getErr == nil {
 				actualHash := sha256.New()
-				_, copyErr := io.Copy(actualHash, body)
+				actualSize, copyErr := io.Copy(actualHash, body)
 				closeErr := body.Close()
 				if copyErr != nil || closeErr != nil {
 					return ObjectRef{}, errors.Join(copyErr, closeErr)
 				}
-				if ref.Size == size && hex.EncodeToString(actualHash.Sum(nil)) == digest {
+				if actualSize == size && hex.EncodeToString(actualHash.Sum(nil)) == digest {
 					delete(state.Uploads, checkpointKey)
 					if _, persistErr := s.persistState(ctx, state, etag); persistErr != nil {
 						return ObjectRef{}, fmt.Errorf("persist completed multipart upload: %w", persistErr)
 					}
+					ref.Size = actualSize
 					ref.SHA256 = digest
 					return ref, nil
 				}
+				return ObjectRef{}, fmt.Errorf("completed multipart object does not match checkpoint: downloaded size %d (want %d), SHA-256 match=%t", actualSize, size, hex.EncodeToString(actualHash.Sum(nil)) == digest)
 			}
-			return ObjectRef{}, fmt.Errorf("multipart upload disappeared and completed object could not be verified: %w", err)
+			return ObjectRef{}, fmt.Errorf("multipart upload disappeared and completed object could not be read: %w", errors.Join(err, getErr))
 		}
 		if err != nil {
 			return ObjectRef{}, fmt.Errorf("list multipart parts %s: %w", key, err)
 		}
+		checkpoint = listed
 		state.Uploads[checkpointKey] = checkpoint
 		if _, err := s.persistState(ctx, state, etag); err != nil {
 			return ObjectRef{}, fmt.Errorf("reconcile multipart part list: %w", err)
@@ -571,17 +593,36 @@ func (s *Service) putImmutable(ctx context.Context, key string, data []byte, ret
 
 var ErrObjectAlreadyExists = errors.New("immutable archive object already exists")
 
-func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, attemptID string, leaseToken int64) (State, string, string, error) {
+func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, attemptID string, leaseToken int64, sourceInstance string) (State, string, string, error) {
 	state, etag, err := s.States.Load(ctx, partitionID)
 	if err == nil {
 		// A process restart that resumes durable snapshot or multipart progress is
 		// the same logical archive attempt. The fencing token distinguishes the
 		// new lease holder from the process that previously owned this attempt.
-		if state.Status != StatusCommitted && state.PendingCommit == nil && state.ActiveAttemptID != "" &&
-			(len(state.SnapshotPaths) > 0 || len(state.Uploads) > 0) {
+		sourceChanged := state.ActiveSourceInstance != sourceInstance
+		if sourceChanged && state.Status != StatusCommitted && state.PendingCommit == nil &&
+			(state.ActiveAttemptID != "" || len(state.SnapshotPaths) > 0 || len(state.Uploads) > 0 || len(state.AttemptObjects) > 0) {
+			state.SupersededAttempts = append(state.SupersededAttempts, SupersededAttempt{
+				AttemptID: state.ActiveAttemptID, SourceInstance: state.ActiveSourceInstance,
+				SnapshotPaths:            append([]string(nil), state.SnapshotPaths...),
+				Uploads:                  cloneUploadCheckpoints(state.Uploads),
+				Objects:                  append([]ObjectRef(nil), state.AttemptObjects...),
+				MultipartCleanupComplete: len(state.Uploads) == 0,
+			})
+			state.SnapshotPaths = nil
+			state.Uploads = nil
+			state.AttemptObjects = nil
+		}
+		if !sourceChanged && state.Status != StatusCommitted && state.PendingCommit == nil && state.ActiveAttemptID != "" {
 			attemptID = state.ActiveAttemptID
 		}
+		if state.Status == StatusCommitted && state.PendingCommit == nil {
+			state.SnapshotPaths = nil
+			state.Uploads = nil
+			state.AttemptObjects = nil
+		}
 		state.ActiveAttemptID = attemptID
+		state.ActiveSourceInstance = sourceInstance
 		state.FencingToken++
 		if leaseToken > state.FencingToken {
 			state.FencingToken = leaseToken
@@ -596,7 +637,7 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 	}
 	state = State{
 		SchemaVersion: 1, PartitionID: partitionID, Region: s.Config.Region,
-		PartitionDate: partitionDate, Status: StatusLocked,
+		PartitionDate: partitionDate, Status: StatusLocked, ActiveSourceInstance: sourceInstance,
 		ActiveAttemptID: attemptID, FencingToken: max64(1, leaseToken),
 		UpdatedAt: s.now(),
 	}
@@ -605,6 +646,54 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 		return State{}, "", "", err
 	}
 	return state, etag, attemptID, nil
+}
+
+func (s *Service) cleanupSupersededUploads(ctx context.Context, state *State, etag *string) error {
+	for i := range state.SupersededAttempts {
+		attempt := &state.SupersededAttempts[i]
+		if attempt.MultipartCleanupComplete {
+			continue
+		}
+		aborter, ok := s.Objects.(MultipartAborter)
+		if !ok {
+			return errors.New("object store cannot abort superseded multipart uploads")
+		}
+		for _, checkpoint := range attempt.Uploads {
+			if err := aborter.AbortMultipart(ctx, checkpoint); err != nil {
+				if errors.Is(err, ErrMultipartUploadNotFound) {
+					continue
+				}
+				return fmt.Errorf("abort superseded multipart upload %q: %w", checkpoint.UploadID, err)
+			}
+		}
+		attempt.MultipartCleanupComplete = true
+		if _, err := s.persistState(ctx, state, etag); err != nil {
+			attempt.MultipartCleanupComplete = false
+			return fmt.Errorf("persist superseded multipart cleanup: %w", err)
+		}
+	}
+	return nil
+}
+
+func cloneUploadCheckpoints(checkpoints map[string]MultipartCheckpoint) map[string]MultipartCheckpoint {
+	if len(checkpoints) == 0 {
+		return nil
+	}
+	cloned := make(map[string]MultipartCheckpoint, len(checkpoints))
+	for key, checkpoint := range checkpoints {
+		checkpoint.Parts = append([]MultipartPart(nil), checkpoint.Parts...)
+		cloned[key] = checkpoint
+	}
+	return cloned
+}
+
+func appendObjectRef(refs []ObjectRef, candidate ObjectRef) []ObjectRef {
+	for _, ref := range refs {
+		if ref.Key == candidate.Key && ref.VersionID == candidate.VersionID {
+			return refs
+		}
+	}
+	return append(refs, candidate)
 }
 
 func (s *Service) fail(ctx context.Context, state State, etag string, cause error) (State, error) {
