@@ -141,6 +141,8 @@ rtk go run ./cmd/logvault-ledger
 
 The writer submits `POST /v1/receipts`, then seals each delivery target with `POST /v1/partitions/{YYYYMMDD}/targets/{target}/seal`; the archive worker reads `GET /v1/partitions/{YYYYMMDD}/sources/{source_instance}/proof`. A proof fails closed until a target has a seal and the successful receipt ranges continuously cover it. These APIs record authenticated writer claims; they do not independently validate event content, Vector ACKs, or source replay. The service must run behind trusted TLS ingress outside local development.
 
+Code running inside this Go module can use `internal/ledgerhttp.Writer` to submit receipts and seals. Configure it with the ledger HTTPS endpoint and the writer token, call `RecordReceipt` only after the batch's actual delivery results are known, and call `Seal` only after the source has closed that target's sequence range. The client enforces HTTPS except on loopback, disables redirects, applies a request timeout, and sanitizes transport errors. It is only an HTTP client: it does not integrate with Vector or make self-reported delivery claims trustworthy. Keep the writer token inside the trusted collector; a source-specific adapter must still bind receipt creation to the selected source's ACK and replay behavior.
+
 ## Download and verify a committed archive
 
 `logvault-restore` reads the authoritative generation from the mutable state bucket, verifies the exact commit marker and manifest versions, then downloads each data object by its recorded version into a new directory. The destination must not already exist. This command prepares a verified snapshot directory; it does not load files into a running VictoriaLogs data directory.
