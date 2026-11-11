@@ -8,7 +8,7 @@
         "iam:GetRole",
         "iam:UpdateAssumeRolePolicy"
       ],
-      "Resource": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs"
+      "Resource": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ARCHIVE_ROLE_NAME}"
     },
     {
       "Sid": "DiscoverEKSCluster",
@@ -32,7 +32,7 @@
       "Sid": "ReadArchiveOIDCProvider",
       "Effect": "Allow",
       "Action": "iam:GetOpenIDConnectProvider",
-      "Resource": "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/oidc.eks.ap-east-1.amazonaws.com/id/*"
+      "Resource": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/oidc.eks.ap-east-1.amazonaws.com/id/*"
     }
   ]
 }

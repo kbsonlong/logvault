@@ -3,5 +3,5 @@
   "region": "ap-east-1",
   "namespace": "kubesphere-logging-system",
   "serviceAccount": "victorialogs-archiver",
-  "roleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs"
+  "roleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ARCHIVE_ROLE_NAME}"
 }

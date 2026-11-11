@@ -19,7 +19,7 @@ func testEnv() map[string]string {
 		"LOGVAULT_ARCHIVE_BUCKET":   "archive-bucket",
 		"LOGVAULT_STATE_BUCKET":     "state-bucket",
 		"LOGVAULT_S3_REGION":        "us-east-1",
-		"LOGVAULT_S3_KMS_KEY_ID":    "arn:aws:kms:us-east-1:123456789012:key/key-id",
+		"LOGVAULT_S3_KMS_KEY_ID":    "arn:aws:kms:us-east-1:account-id:key/key-id",
 		"LOGVAULT_RETENTION_DAYS":   "400",
 		"LOGVAULT_KUBE_NAMESPACE":   "logvault",
 		"LOGVAULT_LEASE_HOLDER":     "archive-worker-0",

@@ -5,7 +5,7 @@
       "Sid": "PassLogVaultRoleToEKSPodIdentity",
       "Effect": "Allow",
       "Action": "iam:PassRole",
-      "Resource": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs",
+      "Resource": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ARCHIVE_ROLE_NAME}",
       "Condition": {
         "StringEquals": {
           "iam:PassedToService": "pods.eks.amazonaws.com"

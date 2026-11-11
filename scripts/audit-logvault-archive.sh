@@ -6,6 +6,7 @@ export AWS_PAGER=""
 export LC_ALL=C
 
 REGION=ap-east-1
+ARCHIVE_REGION=""
 BUCKET=sl-pci-logs-hk
 DATES=""
 FROM_DATE=""
@@ -22,7 +23,8 @@ Usage:
 
 Options:
   --bucket NAME          S3 bucket (default: sl-pci-logs-hk)
-  --region REGION        AWS/S3 region (default: ap-east-1)
+  --region REGION        AWS/S3 bucket region (default: ap-east-1)
+  --archive-region NAME  Region identity used in LogVault object keys (default: --region)
   --dates LIST           Comma or space separated YYYYMMDD dates
   --from-date YYYYMMDD   First date in an inclusive range
   --to-date YYYYMMDD     Last date in an inclusive range
@@ -34,6 +36,8 @@ Options:
 Examples:
   ./scripts/audit-logvault-archive.sh --region ap-east-1 --bucket sl-pci-logs-hk \
     --from-date 20261105 --to-date 20261110
+  ./scripts/audit-logvault-archive.sh --region ap-east-1 --archive-region ap-east-1-pack \
+    --bucket sl-pci-logs-hk --from-date 20261105 --to-date 20261110
 USAGE
 }
 
@@ -43,6 +47,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --bucket) [[ $# -ge 2 ]] || die "--bucket requires a value"; BUCKET=$2; shift 2 ;;
     --region) [[ $# -ge 2 ]] || die "--region requires a value"; REGION=$2; shift 2 ;;
+    --archive-region) [[ $# -ge 2 ]] || die "--archive-region requires a value"; ARCHIVE_REGION=$2; shift 2 ;;
     --dates) [[ $# -ge 2 ]] || die "--dates requires a value"; DATES=$2; shift 2 ;;
     --from-date) [[ $# -ge 2 ]] || die "--from-date requires a value"; FROM_DATE=$2; shift 2 ;;
     --to-date) [[ $# -ge 2 ]] || die "--to-date requires a value"; TO_DATE=$2; shift 2 ;;
@@ -56,6 +61,7 @@ done
 
 command -v aws >/dev/null 2>&1 || die "aws CLI is required"
 command -v jq >/dev/null 2>&1 || die "jq is required"
+[[ -n "$ARCHIVE_REGION" ]] || ARCHIVE_REGION=$REGION
 aws_args=(--region "$REGION")
 [[ -n "$PROFILE" ]] && aws_args+=(--profile "$PROFILE")
 [[ -n "$ENDPOINT_URL" ]] && aws_args+=(--endpoint-url "$ENDPOINT_URL")
@@ -126,13 +132,13 @@ summarize() {
 }
 exists() { aws s3api head-object "${aws_args[@]}" --bucket "$BUCKET" --key "$1" >/dev/null 2>&1; }
 
-printf '%s\n' "LogVault archive audit (read-only)" "bucket=$BUCKET region=$REGION" "generated_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+printf '%s\n' "LogVault archive audit (read-only)" "bucket=$BUCKET s3_region=$REGION archive_region=$ARCHIVE_REGION" "generated_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 printf '%-10s %-36s %-10s %-12s %-14s %-12s %-14s %-9s %-7s %-10s\n' DATE ATTEMPT COMMITTED DATA_OBJECTS DATA_BYTES ALL_OBJECTS ALL_BYTES MANIFEST COMMIT STATE
 printf '%-10s %-36s %-10s %-12s %-14s %-12s %-14s %-9s %-7s %-10s\n' ---------- ------------------------------------ ---------- ------------ -------------- ------------ -------------- --------- ------- ----------
 
 while IFS= read -r partition_date; do
-  root="region=$REGION/partition=$partition_date/"
-  state_key="partition-state/$(state_hash "$REGION/$partition_date").json"
+  root="region=$ARCHIVE_REGION/partition=$partition_date/"
+  state_key="partition-state/$(state_hash "$ARCHIVE_REGION/$partition_date").json"
   state_file="$tmp_dir/state-$partition_date.json"
   status=UNAVAILABLE; committed_attempt=; generation=; object_prefix=
   if aws s3 cp "s3://$BUCKET/$state_key" - "${aws_args[@]}" >"$state_file" 2>/dev/null && jq -e . "$state_file" >/dev/null 2>&1; then

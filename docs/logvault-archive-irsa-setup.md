@@ -4,7 +4,18 @@ The archive pod uses the AWS SDK default credential chain. With `authMode: oidc`
 
 ## IAM role trust policy
 
-Apply [`logvault-archive-trust-policy.json`](logvault-archive-trust-policy.json) to `sl-gz-victorialogs` after replacing `{{OIDC_PROVIDER_ID}}` with the provider ID from the cluster's issuer URL. The `sub` condition is intentionally limited to:
+Render [`logvault-archive-trust-policy.json`](logvault-archive-trust-policy.json) for the AWS account that owns the role. Obtain the account ID from the active AWS CLI identity; get the OIDC provider ID from the cluster issuer shown in EKS Console:
+
+```sh
+export AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+export OIDC_PROVIDER_ID="<provider-id-from-eks-console>"
+export ARCHIVE_ROLE_NAME="<archive-role-name>"
+envsubst '${AWS_ACCOUNT_ID} ${OIDC_PROVIDER_ID} ${ARCHIVE_ROLE_NAME}' \
+  < docs/logvault-archive-trust-policy.json \
+  > /tmp/logvault-archive-trust-policy.json
+```
+
+Use the rendered file as the trust policy for the archive role. Treat the JSON files in `docs/` as templates until rendered; IAM does not expand `${...}` placeholders. The `sub` condition is intentionally limited to:
 
 ```text
 system:serviceaccount:kubesphere-logging-system:victorialogs-archiver
@@ -19,7 +30,7 @@ Attach [`logvault-archive-s3-permissions.json`](logvault-archive-s3-permissions.
 ```yaml
 archive:
   serviceAccountName: victorialogs-archiver
-  serviceAccountRoleArn: arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs
+  serviceAccountRoleArn: arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ARCHIVE_ROLE_NAME}
   createServiceAccount: true
   s3:
     authMode: oidc
@@ -30,7 +41,7 @@ archive:
 For an already managed ServiceAccount, set `createServiceAccount: false`, keep `serviceAccountName`, and leave `serviceAccountRoleArn` empty only when the existing ServiceAccount already has this annotation:
 
 ```yaml
-eks.amazonaws.com/role-arn: arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs
+eks.amazonaws.com/role-arn: arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ARCHIVE_ROLE_NAME}
 ```
 
 Set `minio.enabled: false` in the EKS values file unless the cluster is intentionally using the chart's in-cluster MinIO. When using AWS S3, set `archive.s3.archiveBucket` and `archive.s3.stateBucket` to the target buckets.

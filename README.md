@@ -16,6 +16,8 @@
 
 组件职责、数据流、状态机、故障语义和开发步骤见[整体架构与开发指南](docs/architecture.md)。
 
+从 AWS OIDC/IAM、S3 配置、日常归档检查到日期范围恢复的操作步骤见[LogVault 用户手册](docs/user-guide.md)。
+
 `internal/archive` 提供归档状态机、清单、提交修复和 UTC N-1 调度器；`internal/s3store` 提供可选 Object Lock 的对象写入、状态 CAS、可恢复 multipart 和限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供 Archive leader Lease 和按分区互斥 Lease。`archive --schedule` 内的选主与调度接入代码已实现，完整 Kubernetes/IAM 部署仍需按目标集群验收。RBAC 示例见 `deploy/archive-worker-rbac.yaml`。
 
 `logvault archive --partition YYYYMMDD` 保留为单次手动归档入口。生产中每个 VictoriaLogs Pod 内运行一个独立的 Archive 容器，执行 `logvault archive --schedule`；所有副本竞争同一个 Kubernetes leader Lease。只有本地 VictoriaLogs `/metrics` 健康且获得 Lease 的 archive 进程，才归档 UTC 日期 N-1。常规调度只处理前一天且确实存在的分区；显式配置 `LOGVAULT_ARCHIVE_START_DATE` 才会从指定日期补扫已有分区。对失败分区退避重试。Standby 不运行调度或归档；Lease 丢失或本地 VictoriaLogs 不健康时，leader 取消当前任务并释放 Lease。Archive 容器挂载本地快照 PVC，并通过工作负载身份获得 S3、状态 Bucket 和 Kubernetes Lease 权限。单独的 Archive Controller Deployment 不再需要。
@@ -26,7 +28,7 @@
 
 小文件打包使用 `archive.pack.enabled` opt-in 配置（默认关闭）；启用后，小于 `smallFilesBelowBytes` 的文件写入未压缩 tar pack，pack 目标大小由 `targetSizeBytes` 控制。manifest schema v2 用 `storage: raw|pack` 标识文件来源，并保存 pack ID、数据偏移、长度和文件 SHA-256；pack 对象另有整体 SHA-256。文件清单超过单对象元数据限制时，schema v3 根 manifest 会引用有 SHA-256 和版本校验的分片索引对象，并通过 `file_layout_version` 指明索引条目的布局。恢复器支持 schema v1 原始对象、schema v2 混合格式和 schema v3 分片清单。启用 pack 前应先部署包含相应恢复支持的版本。
 
-`archive.DownloadCommittedArchive` 和 `logvault restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
+`archive.DownloadCommittedArchive` 保留单分区下载校验能力。日期范围模式会逐日读取权威 generation、按精确 S3 对象版本校验 Manifest、文件大小与 SHA-256，全部成功后再把 `partitions` 目录发布到一个空的 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
 
 多个 Archive 容器使用同一个 namespaced leader Lease。每个实例先探测本地 VictoriaLogs `/metrics`，健康时竞争 Lease；只有 Lease holder 运行每日调度、创建本地快照、哈希并上传 S3。Standby 不读写快照、不运行 scheduler。leader 不健康或丢失 Lease 时，取消当前工作并释放选主 Lease；同一来源接管可从共享 State Bucket 和 S3 multipart checkpoint 恢复。若新 leader 来自另一块独立 PVC，旧本地快照不可见，系统会将旧 attempt 标记为 superseded、清理未完成 MPU，并在新来源创建新快照；已经进入 `pending_commit` 的提交决定始终先修复完成。Per-partition Lease 与 leader Lease 分离，分别负责归档互斥和选主。部署示例见 `deploy/archive-worker-rbac.yaml`；Archive 容器与 VictoriaLogs 共挂快照 PVC，并需匹配 workload identity 和本地 VictoriaLogs URL。
 

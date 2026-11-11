@@ -5,7 +5,7 @@
       "Sid": "AllowArchiveServiceAccountViaEKSOIDC",
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/oidc.eks.ap-east-1.amazonaws.com/id/{{OIDC_PROVIDER_ID}}"
+        "Federated": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/oidc.eks.ap-east-1.amazonaws.com/id/${OIDC_PROVIDER_ID}"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
