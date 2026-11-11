@@ -329,6 +329,7 @@ func TestListPartsReconcilesStaleCheckpoint(t *testing.T) {
 func TestCompleteMultipartRequiresCanonicalPartsAndConditionalCreate(t *testing.T) {
 	cp := testCheckpoint()
 	part := MultipartPart{Number: 1, ETag: "etag-1", ChecksumSHA256: "checksum-1", Size: cp.Size}
+	cp.Parts = []MultipartPart{part}
 	fake := &fakeAPI{
 		listPartsOut:     &s3.ListPartsOutput{Parts: []types.Part{{PartNumber: aws.Int32(1), ETag: aws.String(part.ETag), ChecksumSHA256: aws.String(part.ChecksumSHA256), Size: aws.Int64(part.Size)}}},
 		multipartHeadOut: &s3.HeadObjectOutput{VersionId: aws.String("v-mpu"), ContentLength: aws.Int64(cp.Size), ETag: aws.String("multipart-etag"), ChecksumSHA256: aws.String("composite-checksum"), Metadata: map[string]string{"logvault-sha256": cp.SHA256Hex}, ObjectLockMode: types.ObjectLockModeCompliance, ObjectLockRetainUntilDate: aws.Time(cp.RetainUntil)},
@@ -343,6 +344,21 @@ func TestCompleteMultipartRequiresCanonicalPartsAndConditionalCreate(t *testing.
 	}
 	if ref.VersionID != "v-mpu" || ref.SourceSHA256Hex != cp.SHA256Hex || ref.RetentionMode != "COMPLIANCE" || ref.ChecksumSHA256 != "composite-checksum" {
 		t.Fatalf("unexpected verified ref: %+v", ref)
+	}
+}
+
+func TestCompleteMultipartRejectsChangedVerifiedPart(t *testing.T) {
+	cp := testCheckpoint()
+	cp.Parts = []MultipartPart{{Number: 1, ETag: "old-etag", ChecksumSHA256: "old-checksum", Size: cp.Size}}
+	fake := &fakeAPI{listPartsOut: &s3.ListPartsOutput{Parts: []types.Part{{
+		PartNumber: aws.Int32(1), ETag: aws.String("new-etag"), ChecksumSHA256: aws.String("new-checksum"), Size: aws.Int64(cp.Size),
+	}}}}
+	store := newWithAPI(fake, Config{Bucket: "archive", Region: "us-east-1"})
+	if _, err := store.CompleteMultipart(context.Background(), cp); err == nil {
+		t.Fatal("completed multipart upload after verified part changed")
+	}
+	if fake.completeInput != nil {
+		t.Fatal("sent CompleteMultipartUpload with an unverified part")
 	}
 }
 

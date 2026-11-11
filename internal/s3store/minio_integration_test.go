@@ -131,9 +131,11 @@ func TestMinIOMultipartResume(t *testing.T) {
 	if len(reconciled.Parts) != 1 || reconciled.Parts[0].Number != 1 {
 		t.Fatalf("ListParts did not recover uploaded part: %+v", reconciled.Parts)
 	}
-	if _, err := store.UploadPart(ctx, reconciled, 2, bytes.NewReader(data[minMultipartPartSize:]), 1); err != nil {
+	part, err := store.UploadPart(ctx, reconciled, 2, bytes.NewReader(data[minMultipartPartSize:]), 1)
+	if err != nil {
 		t.Fatal(err)
 	}
+	reconciled.Parts = append(reconciled.Parts, part)
 	ref, err := store.CompleteMultipart(ctx, reconciled)
 	if err != nil {
 		t.Fatal(err)

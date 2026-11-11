@@ -232,10 +232,24 @@ func (s *Store) CompleteMultipart(ctx context.Context, checkpoint MultipartCheck
 	if len(canonical.Parts) != wantCount {
 		return ObjectRef{}, fmt.Errorf("multipart upload has %d of %d required parts", len(canonical.Parts), wantCount)
 	}
+	if len(checkpoint.Parts) != wantCount {
+		return ObjectRef{}, fmt.Errorf("multipart upload has %d verified parts, want %d", len(checkpoint.Parts), wantCount)
+	}
+	verified := make(map[int32]MultipartPart, wantCount)
+	for _, part := range checkpoint.Parts {
+		if _, exists := verified[part.Number]; exists {
+			return ObjectRef{}, fmt.Errorf("duplicate verified multipart part %d", part.Number)
+		}
+		verified[part.Number] = part
+	}
 	completed := make([]types.CompletedPart, 0, wantCount)
 	for i, part := range canonical.Parts {
 		if int(part.Number) != i+1 {
 			return ObjectRef{}, fmt.Errorf("multipart upload is missing part %d", i+1)
+		}
+		expected, ok := verified[part.Number]
+		if !ok || expected.Size != part.Size || expected.ChecksumSHA256 != part.ChecksumSHA256 || expected.ETag != part.ETag {
+			return ObjectRef{}, fmt.Errorf("multipart part %d changed after verification", part.Number)
 		}
 		completed = append(completed, types.CompletedPart{
 			PartNumber: aws.Int32(part.Number), ETag: aws.String(part.ETag), ChecksumSHA256: aws.String(part.ChecksumSHA256),
