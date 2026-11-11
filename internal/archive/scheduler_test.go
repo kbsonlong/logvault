@@ -25,6 +25,23 @@ func TestSchedulerRunOnceArchivesThroughPreviousUTCDateAndSkipsCommitted(t *test
 	}
 }
 
+func TestSchedulerReportsCompletedPartitionState(t *testing.T) {
+	archiver := &schedulerTestArchiver{}
+	scheduler := testScheduler(archiver, "20261020", time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC))
+	var completedDate string
+	var completed State
+	scheduler.OnPartitionComplete = func(date string, state State) {
+		completedDate = date
+		completed = state
+	}
+	if err := scheduler.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if completedDate != "20261020" || completed.Status != StatusCommitted || completed.CommittedGeneration != 1 || completed.Committed == nil {
+		t.Fatalf("completion callback = date %q, state %+v", completedDate, completed)
+	}
+}
+
 func TestSchedulerAlertsImmediatelyForReconciliation(t *testing.T) {
 	archiver := &schedulerTestArchiver{errorsByDate: map[string][]error{
 		"20261018": {ErrNeedsReconciliation},
@@ -192,9 +209,12 @@ func (a *schedulerTestArchiver) Archive(_ context.Context, date string) (State, 
 	a.dates = append(a.dates, date)
 	queued := a.errorsByDate[date]
 	if len(queued) == 0 {
-		return State{Status: StatusCommitted}, nil
+		return State{Status: StatusCommitted, CommittedGeneration: 1, Committed: &CommitRef{AttemptID: "test-attempt"}}, nil
 	}
 	err := queued[0]
 	a.errorsByDate[date] = queued[1:]
+	if errors.Is(err, ErrAlreadyCommitted) {
+		return State{Status: StatusCommitted, CommittedGeneration: 1, Committed: &CommitRef{AttemptID: "existing"}}, err
+	}
 	return State{}, err
 }

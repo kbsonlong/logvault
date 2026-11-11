@@ -35,6 +35,7 @@ type Scheduler struct {
 	Clock                func() time.Time
 	Sleep                func(context.Context, time.Duration) error
 	OnFailure            func(partitionDate string, attempt int, err error)
+	OnPartitionComplete  func(partitionDate string, state State)
 	OnPartitionListError func(error)
 	OnScheduleWarning    func(utcRun, referenceRun time.Time)
 	Metrics              *SchedulerMetrics
@@ -147,7 +148,7 @@ func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) 
 		defer s.Metrics.EndPartition()
 	}
 	for attempt := 1; attempt <= s.RetryAttempts; attempt++ {
-		_, err := s.Archiver.Archive(ctx, partitionDate)
+		state, err := s.Archiver.Archive(ctx, partitionDate)
 		result := schedulerAttemptFailure
 		succeeded := err == nil || errors.Is(err, ErrAlreadyCommitted)
 		if err == nil {
@@ -159,6 +160,9 @@ func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) 
 			s.Metrics.RecordAttempt(result, s.now())
 		}
 		if succeeded {
+			if state.Status == StatusCommitted && s.OnPartitionComplete != nil {
+				s.OnPartitionComplete(partitionDate, state)
+			}
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -171,6 +175,9 @@ func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) 
 			return err
 		}
 		if attempt == s.RetryAttempts {
+			if state.Status == StatusCommitted && s.OnPartitionComplete != nil {
+				s.OnPartitionComplete(partitionDate, state)
+			}
 			if s.OnFailure != nil {
 				s.OnFailure(partitionDate, attempt, err)
 			}

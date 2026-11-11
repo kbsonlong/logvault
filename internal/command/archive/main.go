@@ -150,6 +150,15 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 			OnPartitionListError: func(err error) {
 				log.Printf("logvault archive: failed to list VictoriaLogs partitions: %v", err)
 			},
+			OnPartitionComplete: func(partitionDate string, state archive.State) {
+				attemptID, manifestKey := "", ""
+				if state.Committed != nil {
+					attemptID = state.Committed.AttemptID
+					manifestKey = state.Committed.Manifest.Key
+				}
+				log.Printf("logvault archive: scheduled partition %s status=%s generation=%d attempt=%s cleanup_status=%s manifest=%s",
+					partitionDate, state.Status, state.CommittedGeneration, attemptID, state.CleanupStatus, manifestKey)
+			},
 			OnFailure: func(partitionDate string, attempts int, cause error) {
 				fmt.Fprintf(os.Stderr, "logvault archive: scheduled partition %s failed after %d attempt(s): %v\n", partitionDate, attempts, cause)
 				if notifier != nil {
