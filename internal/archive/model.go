@@ -167,6 +167,14 @@ type ObjectStore interface {
 	Get(ctx context.Context, key, versionID string) (io.ReadCloser, ObjectRef, error)
 }
 
+// ObjectRetentionPolicy is implemented by object stores that can report
+// whether archive objects are expected to carry S3 Object Lock retention.
+// Stores that do not implement it retain the historical strict verification
+// behavior used by the in-memory and test stores.
+type ObjectRetentionPolicy interface {
+	ObjectLockEnabled() bool
+}
+
 // ResumableObjectStore adds multipart operations for snapshot files. The
 // archive service persists each returned part in State.Uploads after upload.
 type ResumableObjectStore interface {

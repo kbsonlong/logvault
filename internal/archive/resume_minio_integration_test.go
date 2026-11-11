@@ -34,10 +34,7 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 	}
 	stateBucket := os.Getenv("LOGVAULT_MINIO_STATE_BUCKET")
 	if stateBucket == "" {
-		stateBucket = "logvault-state-local"
-	}
-	if archiveBucket == stateBucket {
-		t.Fatal("MinIO archive and state buckets must be different")
+		stateBucket = archiveBucket
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -47,6 +44,7 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 		store, err := s3store.New(ctx, s3store.Config{
 			Bucket: bucket, Region: minIORegion(), Endpoint: endpoint,
 			AccessKeyID: accessKey, SecretAccessKey: secretKey, ForcePathStyle: true,
+			ObjectLockEnabled: boolPointer(minioObjectLockEnabled()),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -143,7 +141,8 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 			if ref.VersionID != second.Committed.Manifest.VersionID {
 				t.Fatalf("manifest version = %q, want committed version %q", ref.VersionID, second.Committed.Manifest.VersionID)
 			}
-			dataKey := objectPrefix(service.Config.Region, service.Config.ClusterName, service.Config.StorageID, partitionDate, second.Committed.AttemptID) + "data/snapshot-0000/partition.dat"
+			config := makeService().Config
+			dataKey := objectPrefix(config.Region, config.ClusterName, config.StorageID, partitionDate, second.Committed.AttemptID) + "data/snapshot-0000/partition.dat"
 			dataBody, dataRef, err := (S3Objects{Store: archiveStore}).Get(ctx, dataKey, "")
 			if err != nil {
 				t.Fatal(err)
@@ -161,8 +160,8 @@ func TestMinIOServiceResumesAfterMultipartFaultWindows(t *testing.T) {
 				t.Fatalf("head exact recovered data version: %v", err)
 			}
 			minimumRetention := partitionEnd(partitionDate).Add(366 * 24 * time.Hour)
-			if head.RetentionMode != "COMPLIANCE" || head.VersionID != dataRef.VersionID || head.ContentLength != int64(len(payload)) || head.RetainUntil.Before(minimumRetention) {
-				t.Fatalf("recovered data version lacks expected Object Lock: version=%q size=%d mode=%q retain_until=%s want at least %s", head.VersionID, head.ContentLength, head.RetentionMode, head.RetainUntil, minimumRetention)
+			if head.VersionID != dataRef.VersionID || head.ContentLength != int64(len(payload)) || (minioObjectLockEnabled() && (head.RetentionMode != "COMPLIANCE" || head.RetainUntil.Before(minimumRetention))) {
+				t.Fatalf("recovered data version failed verification: version=%q size=%d mode=%q retain_until=%s", head.VersionID, head.ContentLength, head.RetentionMode, head.RetainUntil)
 			}
 
 			persisted, _, err := (S3StateStore{Store: stateStore}).Load(ctx, second.PartitionID)
@@ -212,3 +211,7 @@ func (s *minIOResumeFaultStore) CompleteMultipart(ctx context.Context, checkpoin
 
 var _ ResumableObjectStore = (*minIOResumeFaultStore)(nil)
 var _ ObjectStore = (*minIOResumeFaultStore)(nil)
+
+func minioObjectLockEnabled() bool { return os.Getenv("LOGVAULT_S3_OBJECT_LOCK_ENABLED") == "true" }
+
+func boolPointer(value bool) *bool { return &value }

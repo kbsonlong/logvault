@@ -37,7 +37,7 @@ func TestMinIOPutImmutableUploadRateLimit(t *testing.T) {
 	store, err := New(ctx, Config{
 		Bucket: bucket, Region: minioRegion(), Endpoint: endpoint,
 		AccessKeyID: accessKey, SecretAccessKey: secretKey,
-		ForcePathStyle: true, UploadBytesPerSecond: limit,
+		ForcePathStyle: true, UploadBytesPerSecond: limit, ObjectLockEnabled: boolPointer(minioObjectLockEnabled()),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestMinIOPutImmutableUploadRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ref.VersionID == "" || ref.ContentLength != int64(len(data)) || ref.SourceSHA256Hex != hex.EncodeToString(digest[:]) || ref.RetentionMode != "COMPLIANCE" || ref.RetainUntil.Before(retainUntil) {
+	if ref.VersionID == "" || ref.ContentLength != int64(len(data)) || ref.SourceSHA256Hex != hex.EncodeToString(digest[:]) || (minioObjectLockEnabled() && (ref.RetentionMode != "COMPLIANCE" || ref.RetainUntil.Before(retainUntil))) {
 		t.Fatalf("PutImmutable returned an unverified object: %+v", ref)
 	}
 
@@ -102,7 +102,7 @@ func TestMinIOConcurrentPutImmutableUploadsShareRateLimit(t *testing.T) {
 	store, err := New(ctx, Config{
 		Bucket: bucket, Region: minioRegion(), Endpoint: endpoint,
 		AccessKeyID: accessKey, SecretAccessKey: secretKey,
-		ForcePathStyle: true, UploadBytesPerSecond: limit,
+		ForcePathStyle: true, UploadBytesPerSecond: limit, ObjectLockEnabled: boolPointer(minioObjectLockEnabled()),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func TestMinIOConcurrentPutImmutableUploadsShareRateLimit(t *testing.T) {
 		if result.err != nil {
 			t.Fatalf("PutImmutable(%q): %v", result.key, result.err)
 		}
-		if result.ref.VersionID == "" || result.ref.ContentLength != int64(len(data)) || result.ref.SourceSHA256Hex != hex.EncodeToString(digest[:]) || result.ref.RetentionMode != "COMPLIANCE" {
+		if result.ref.VersionID == "" || result.ref.ContentLength != int64(len(data)) || result.ref.SourceSHA256Hex != hex.EncodeToString(digest[:]) || (minioObjectLockEnabled() && result.ref.RetentionMode != "COMPLIANCE") {
 			t.Fatalf("PutImmutable(%q) returned an unverified object: %+v", result.key, result.ref)
 		}
 	}

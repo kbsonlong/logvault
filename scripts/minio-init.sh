@@ -5,10 +5,19 @@ endpoint=${MINIO_ENDPOINT:-http://minio:9000}
 root_user=${MINIO_ROOT_USER:-localminioadmin}
 root_password=${MINIO_ROOT_PASSWORD:-localminioadminSecret}
 bucket=${LOGVAULT_BUCKET:-logvault-archive-local}
-state_bucket=${LOGVAULT_STATE_BUCKET:-logvault-state-local}
+state_bucket=${LOGVAULT_STATE_BUCKET:-$bucket}
 access_key=${LOGVAULT_ACCESS_KEY:-logvault-local}
 secret_key=${LOGVAULT_SECRET_KEY:-logvault-local-secret}
 retention_days=${LOGVAULT_RETENTION_DAYS:-366}
+object_lock_enabled=${LOGVAULT_S3_OBJECT_LOCK_ENABLED:-false}
+
+case "$object_lock_enabled" in
+  true|false) ;;
+  *)
+    echo "LOGVAULT_S3_OBJECT_LOCK_ENABLED must be true or false" >&2
+    exit 2
+    ;;
+esac
 
 case "$bucket" in
   *[!a-z0-9.-]*|.*|*.)
@@ -22,10 +31,6 @@ case "$state_bucket" in
     exit 2
     ;;
 esac
-if [ "$bucket" = "$state_bucket" ]; then
-  echo "Archive and state buckets must be separate" >&2
-  exit 2
-fi
 case "$retention_days" in
   ''|*[!0-9]*)
     echo "LOGVAULT_RETENTION_DAYS must be a positive integer" >&2
@@ -50,17 +55,25 @@ until mc ready local >/dev/null 2>&1; do
 done
 
 if ! mc ls "local/$bucket" >/dev/null 2>&1; then
-  mc mb --with-lock "local/$bucket"
+  if [ "$object_lock_enabled" = "true" ]; then
+    mc mb --with-lock "local/$bucket"
+  else
+    mc mb "local/$bucket"
+  fi
 fi
-if ! mc ls "local/$state_bucket" >/dev/null 2>&1; then
+if [ "$bucket" != "$state_bucket" ] && ! mc ls "local/$state_bucket" >/dev/null 2>&1; then
   mc mb "local/$state_bucket"
 fi
 
 # These operations are intentionally repeated so the script remains safe to rerun.
 mc version enable "local/$bucket"
-mc retention set --default COMPLIANCE "${retention_days}d" "local/$bucket"
+# LogVault applies Object Lock per archive object. Do not configure bucket-wide
+# default retention, because mutable state under partition-state/ must stay writable.
+retention_info=$(mc retention info --default "local/$bucket" 2>/dev/null || true)
+case "$retention_info" in
+  *"configured for"*) mc retention clear --default "local/$bucket" ;;
+esac
 mc version info "local/$bucket"
-mc retention info --default "local/$bucket"
 
 policy_file=$(mktemp)
 trap 'rm -f "$policy_file"' EXIT HUP INT TERM
@@ -123,6 +136,10 @@ fi
 mc admin policy attach local logvault-local --user "$access_key"
 
 echo "MinIO bucket is ready: $bucket"
-echo "Object Lock default retention: COMPLIANCE ${retention_days}d"
+if [ "$object_lock_enabled" = "true" ]; then
+  echo "Archive object retention: COMPLIANCE ${retention_days}d"
+else
+  echo "Archive object retention: disabled; SHA-256 and version checks remain enabled"
+fi
 echo "Local application access key: $access_key"
 echo "S3 endpoint from host: http://localhost:9000"

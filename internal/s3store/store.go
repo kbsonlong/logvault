@@ -40,6 +40,11 @@ type Config struct {
 	ForcePathStyle       bool
 	KMSKeyID             string
 	UploadBytesPerSecond int64
+	// ObjectLockEnabled controls whether immutable archive writes request and
+	// verify S3 Object Lock retention. A nil value preserves the historical
+	// Object Lock behavior for library callers; command-line deployments pass
+	// the explicit LOGVAULT_S3_OBJECT_LOCK_ENABLED setting.
+	ObjectLockEnabled *bool
 }
 
 // ObjectRef identifies an immutable object version. ETag is informational;
@@ -69,11 +74,12 @@ type api interface {
 
 // Store uploads and reads version-addressed immutable S3 objects.
 type Store struct {
-	client  api
-	bucket  string
-	region  string
-	kmsKey  string
-	limiter *rate.Limiter
+	client            api
+	bucket            string
+	region            string
+	kmsKey            string
+	limiter           *rate.Limiter
+	objectLockEnabled bool
 }
 
 func New(ctx context.Context, cfg Config) (*Store, error) {
@@ -117,12 +123,29 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 }
 
 func newWithAPI(client api, cfg Config) *Store {
-	s := &Store{client: client, bucket: cfg.Bucket, region: cfg.Region, kmsKey: cfg.KMSKeyID}
+	objectLockEnabled := true
+	if cfg.ObjectLockEnabled != nil {
+		objectLockEnabled = *cfg.ObjectLockEnabled
+	}
+	s := &Store{client: client, bucket: cfg.Bucket, region: cfg.Region, kmsKey: cfg.KMSKeyID, objectLockEnabled: objectLockEnabled}
 	if cfg.UploadBytesPerSecond > 0 {
 		burst := 64 * 1024
 		s.limiter = rate.NewLimiter(rate.Limit(cfg.UploadBytesPerSecond), burst)
 	}
 	return s
+}
+
+// ObjectLockEnabled reports whether this store requests and verifies S3
+// Object Lock retention for immutable archive objects.
+func (s *Store) ObjectLockEnabled() bool {
+	return s.objectLockEnabled
+}
+
+func lockMode(enabled bool) string {
+	if enabled {
+		return string(types.ObjectLockModeCompliance)
+	}
+	return ""
 }
 
 // PutImmutable creates a new object version only when the key has no current
@@ -152,16 +175,18 @@ func (s *Store) PutImmutable(ctx context.Context, key string, body io.Reader, si
 	tracker, uploadBody, contentHash := s.prepareUpload(ctx, body, size, true)
 
 	input := &s3.PutObjectInput{
-		Bucket:                    aws.String(s.bucket),
-		Key:                       aws.String(key),
-		Body:                      uploadBody,
-		ContentLength:             aws.Int64(size),
-		ChecksumAlgorithm:         types.ChecksumAlgorithmSha256,
-		ChecksumSHA256:            aws.String(base64.StdEncoding.EncodeToString(digest)),
-		IfNoneMatch:               aws.String("*"),
-		ObjectLockMode:            types.ObjectLockModeCompliance,
-		ObjectLockRetainUntilDate: aws.Time(retainUntil),
-		Metadata:                  map[string]string{"logvault-sha256": strings.ToLower(sha256Hex)},
+		Bucket:            aws.String(s.bucket),
+		Key:               aws.String(key),
+		Body:              uploadBody,
+		ContentLength:     aws.Int64(size),
+		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		ChecksumSHA256:    aws.String(base64.StdEncoding.EncodeToString(digest)),
+		IfNoneMatch:       aws.String("*"),
+		Metadata:          map[string]string{"logvault-sha256": strings.ToLower(sha256Hex)},
+	}
+	if s.objectLockEnabled {
+		input.ObjectLockMode = types.ObjectLockModeCompliance
+		input.ObjectLockRetainUntilDate = aws.Time(retainUntil)
 	}
 	if s.kmsKey != "" {
 		input.ServerSideEncryption = types.ServerSideEncryptionAwsKms
@@ -187,7 +212,7 @@ func (s *Store) PutImmutable(ctx context.Context, key string, body io.Reader, si
 		ETag:            aws.ToString(output.ETag),
 		ContentLength:   size,
 		ChecksumSHA256:  aws.ToString(output.ChecksumSHA256),
-		RetentionMode:   string(types.ObjectLockModeCompliance),
+		RetentionMode:   lockMode(s.objectLockEnabled),
 		RetainUntil:     retainUntil,
 		SourceSHA256Hex: strings.ToLower(sha256Hex),
 	}, nil

@@ -466,6 +466,11 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 	}
 	ref, putErr := s.Objects.PutImmutable(ctx, key, localReadLimited(ctx, input), file.size, digest, retainUntil)
 	closeErr := input.Close()
+	if errors.Is(putErr, ErrObjectAlreadyExists) {
+		if recovered, recoverErr := s.recoverExistingObject(ctx, key, file.size, digest, retainUntil); recoverErr == nil {
+			return recovered, nil
+		}
+	}
 	if putErr != nil {
 		return ObjectRef{}, fmt.Errorf("upload %s: %w", file.key, putErr)
 	}
@@ -602,6 +607,16 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 
 	ref, err := store.CompleteMultipart(ctx, checkpoint)
 	if err != nil {
+		if errors.Is(err, ErrObjectAlreadyExists) {
+			if recovered, recoverErr := s.recoverExistingObject(ctx, checkpoint.Key, size, digest, retainUntil); recoverErr == nil {
+				delete(state.Uploads, checkpointKey)
+				if _, persistErr := s.persistState(ctx, state, etag); persistErr != nil {
+					state.Uploads[checkpointKey] = checkpoint
+					return ObjectRef{}, fmt.Errorf("persist completed multipart upload: %w", persistErr)
+				}
+				return recovered, nil
+			}
+		}
 		return ObjectRef{}, fmt.Errorf("complete multipart upload %s: %w", checkpoint.Key, err)
 	}
 	body, actual, err := s.Objects.Get(ctx, ref.Key, ref.VersionID)
@@ -715,10 +730,41 @@ func (s *Service) putImmutable(ctx context.Context, key string, data []byte, ret
 	ref, err := s.Objects.PutImmutable(ctx, key, bytes.NewReader(data), int64(len(data)), sha256Hex(data), retainUntil)
 	if err != nil {
 		if errors.Is(err, ErrObjectAlreadyExists) {
-			return ObjectRef{}, err
+			return s.recoverExistingObject(ctx, key, int64(len(data)), sha256Hex(data), retainUntil)
 		}
 		return ObjectRef{}, err
 	}
+	return ref, nil
+}
+
+// recoverExistingObject accepts an immutable object that was uploaded before a
+// crash or state CAS failure. The object is reused only after reading its
+// complete bytes and matching the expected SHA-256 and size. This keeps retry
+// idempotence while rejecting a key collision with different content.
+func (s *Service) recoverExistingObject(ctx context.Context, key string, size int64, digest string, retainUntil time.Time) (ObjectRef, error) {
+	body, ref, err := s.Objects.Get(ctx, key, "")
+	if err != nil {
+		return ObjectRef{}, err
+	}
+	hash := sha256.New()
+	actualSize, copyErr := io.Copy(hash, body)
+	closeErr := body.Close()
+	if copyErr != nil || closeErr != nil {
+		return ObjectRef{}, errors.Join(copyErr, closeErr)
+	}
+	if actualSize != size || hex.EncodeToString(hash.Sum(nil)) != digest {
+		return ObjectRef{}, fmt.Errorf("existing immutable object does not match expected size or SHA-256: key=%s size=%d want=%d", key, actualSize, size)
+	}
+	if objectLockRequired(s.Objects) {
+		if ref.VersionID == "" {
+			return ObjectRef{}, errors.New("existing immutable object has no version ID while Object Lock is enabled")
+		}
+		if ref.RetainUntil.Before(retainUntil) {
+			return ObjectRef{}, errors.New("existing immutable object retention is earlier than requested")
+		}
+	}
+	ref.Size = size
+	ref.SHA256 = digest
 	return ref, nil
 }
 
@@ -862,8 +908,8 @@ func (s *Service) validate(date string) error {
 			return errors.New("snapshot root is required for local snapshot sources")
 		}
 	}
-	if s.Config.RetentionDays < 366 {
-		return errors.New("retention must be at least 366 days")
+	if s.Config.RetentionDays < 1 {
+		return errors.New("retention must be at least one day")
 	}
 	if s.Config.UploadPartSize != 0 && (s.Config.UploadPartSize < minS3UploadPartSize || s.Config.UploadPartSize > maxS3UploadPartSize) {
 		return fmt.Errorf("multipart part size must be between %d and %d bytes", minS3UploadPartSize, maxS3UploadPartSize)

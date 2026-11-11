@@ -13,9 +13,8 @@ import (
 	"time"
 )
 
-// TestMinIOImmutableRoundTrip exercises real conditional PUT, Object Lock,
-// version-addressed HEAD/GET and SHA-256 upload behavior. Start the local
-// object-lock-enabled MinIO stack before setting LOGVAULT_MINIO_ENDPOINT.
+// TestMinIOImmutableRoundTrip exercises real conditional PUT, optional Object
+// Lock, version-addressed HEAD/GET and SHA-256 upload behavior.
 func TestMinIOImmutableRoundTrip(t *testing.T) {
 	endpoint := os.Getenv("LOGVAULT_MINIO_ENDPOINT")
 	if endpoint == "" {
@@ -34,18 +33,19 @@ func TestMinIOImmutableRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	store, err := New(ctx, Config{
-		Bucket:          bucket,
-		Region:          minioRegion(),
-		Endpoint:        endpoint,
-		AccessKeyID:     accessKey,
-		SecretAccessKey: secretKey,
-		ForcePathStyle:  true,
+		Bucket:            bucket,
+		Region:            minioRegion(),
+		Endpoint:          endpoint,
+		AccessKeyID:       accessKey,
+		SecretAccessKey:   secretKey,
+		ForcePathStyle:    true,
+		ObjectLockEnabled: boolPointer(minioObjectLockEnabled()),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	content := "local-minio-object-lock-check"
+	content := "local-minio-integrity-check"
 	digest := sha256.Sum256([]byte(content))
 	key := "integration/" + time.Now().UTC().Format("20060102T150405.000000000") + "/payload.txt"
 	retainUntil := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
@@ -54,15 +54,15 @@ func TestMinIOImmutableRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ref.VersionID == "" {
-		t.Fatal("MinIO did not return a version ID; verify bucket versioning/Object Lock is enabled")
+		t.Fatal("MinIO did not return a version ID; verify bucket versioning is enabled")
 	}
 
 	head, err := store.Head(ctx, key, ref.VersionID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if head.RetentionMode != "COMPLIANCE" || !head.RetainUntil.Equal(retainUntil) || head.SourceSHA256Hex != hex.EncodeToString(digest[:]) {
-		t.Fatalf("unexpected Object Lock metadata: mode=%q retainUntil=%s", head.RetentionMode, head.RetainUntil)
+	if head.SourceSHA256Hex != hex.EncodeToString(digest[:]) || (minioObjectLockEnabled() && (head.RetentionMode != "COMPLIANCE" || !head.RetainUntil.Equal(retainUntil))) {
+		t.Fatalf("unexpected object metadata: mode=%q retainUntil=%s sha256=%q", head.RetentionMode, head.RetainUntil, head.SourceSHA256Hex)
 	}
 	if head.VersionID != ref.VersionID {
 		t.Fatalf("HEAD version = %q, want %q", head.VersionID, ref.VersionID)
@@ -88,7 +88,7 @@ func TestMinIOImmutableRoundTrip(t *testing.T) {
 }
 
 // TestMinIOMultipartResume verifies that S3's part listing repairs a stale
-// checkpoint and that completion preserves immutable creation and Object Lock.
+// checkpoint and that completion preserves immutable creation and checksums.
 func TestMinIOMultipartResume(t *testing.T) {
 	endpoint := os.Getenv("LOGVAULT_MINIO_ENDPOINT")
 	if endpoint == "" {
@@ -105,7 +105,7 @@ func TestMinIOMultipartResume(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	store, err := New(ctx, Config{Bucket: bucket, Region: minioRegion(), Endpoint: endpoint, AccessKeyID: accessKey, SecretAccessKey: secretKey, ForcePathStyle: true})
+	store, err := New(ctx, Config{Bucket: bucket, Region: minioRegion(), Endpoint: endpoint, AccessKeyID: accessKey, SecretAccessKey: secretKey, ForcePathStyle: true, ObjectLockEnabled: boolPointer(minioObjectLockEnabled())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestMinIOMultipartResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ref.VersionID == "" || ref.ContentLength != int64(len(data)) || ref.SourceSHA256Hex != hex.EncodeToString(digest[:]) || ref.RetentionMode != "COMPLIANCE" || ref.RetainUntil.Before(deadline) {
+	if ref.VersionID == "" || ref.ContentLength != int64(len(data)) || ref.SourceSHA256Hex != hex.EncodeToString(digest[:]) || (minioObjectLockEnabled() && (ref.RetentionMode != "COMPLIANCE" || ref.RetainUntil.Before(deadline))) {
 		t.Fatalf("completed object failed verification: %+v", ref)
 	}
 	overwriteDigest := sha256.Sum256([]byte("overwrite"))
@@ -163,3 +163,7 @@ func minioRegion() string {
 	}
 	return "us-east-1"
 }
+
+func minioObjectLockEnabled() bool { return os.Getenv("LOGVAULT_S3_OBJECT_LOCK_ENABLED") == "true" }
+
+func boolPointer(value bool) *bool { return &value }

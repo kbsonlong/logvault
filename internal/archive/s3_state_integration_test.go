@@ -28,13 +28,14 @@ func TestMinIOStateStoreCAS(t *testing.T) {
 	}
 	bucket := os.Getenv("LOGVAULT_MINIO_STATE_BUCKET")
 	if bucket == "" {
-		bucket = "logvault-state-local"
+		bucket = "logvault-archive-local"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	store, err := s3store.New(ctx, s3store.Config{
 		Bucket: bucket, Region: minIORegion(), Endpoint: endpoint,
 		AccessKeyID: accessKey, SecretAccessKey: secretKey, ForcePathStyle: true,
+		ObjectLockEnabled: boolPointer(false),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +95,7 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 	}
 	stateBucket := os.Getenv("LOGVAULT_MINIO_STATE_BUCKET")
 	if stateBucket == "" {
-		stateBucket = "logvault-state-local"
+		stateBucket = archiveBucket
 	}
 	region := minIORegion()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -103,6 +104,7 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 		store, err := s3store.New(ctx, s3store.Config{
 			Bucket: bucket, Region: region, Endpoint: endpoint,
 			AccessKeyID: accessKey, SecretAccessKey: secretKey, ForcePathStyle: true,
+			ObjectLockEnabled: boolPointer(minioObjectLockEnabled()),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -159,8 +161,8 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 		if headErr != nil {
 			t.Fatal(headErr)
 		}
-		if head.RetentionMode != "COMPLIANCE" || head.VersionID != ref.VersionID {
-			t.Fatalf("archive object is not locked at the committed version: %+v", head)
+		if head.VersionID != ref.VersionID || (minioObjectLockEnabled() && head.RetentionMode != "COMPLIANCE") {
+			t.Fatalf("archive object failed version/retention verification: %+v", head)
 		}
 	}
 

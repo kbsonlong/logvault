@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestLoadConfigRequiresSeparateArchiveAndStateBuckets(t *testing.T) {
+func TestLoadConfigAllowsArchiveAndStateInSameBucket(t *testing.T) {
 	env := map[string]string{
 		"LOGVAULT_S3_REGION":        "us-east-1",
 		"LOGVAULT_ARCHIVE_BUCKET":   "archive",
@@ -29,8 +29,9 @@ func TestLoadConfigRequiresSeparateArchiveAndStateBuckets(t *testing.T) {
 	}
 
 	env["LOGVAULT_STATE_BUCKET"] = "archive"
-	if _, err := loadConfig(lookup); err == nil || !strings.Contains(err.Error(), "must be different") {
-		t.Fatalf("same-bucket config error = %v, want separate-bucket rejection", err)
+	cfg, err = loadConfig(lookup)
+	if err != nil || cfg.archiveBucket != "archive" || cfg.stateBucket != "archive" {
+		t.Fatalf("same-bucket config = %+v, error = %v", cfg, err)
 	}
 }
 

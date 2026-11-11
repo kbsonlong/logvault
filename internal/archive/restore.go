@@ -54,7 +54,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if state.Committed == nil || state.CommittedGeneration < 1 || state.Committed.ArchiveGeneration != state.CommittedGeneration {
 		return Manifest{}, errors.New("partition has no authoritative committed archive generation")
 	}
-	if state.Committed.Commit.VersionID == "" || state.Committed.Manifest.VersionID == "" {
+	if objectLockRequired(objects) && (state.Committed.Commit.VersionID == "" || state.Committed.Manifest.VersionID == "") {
 		return Manifest{}, errors.New("committed archive is missing exact object version references")
 	}
 
@@ -62,8 +62,10 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if err != nil {
 		return Manifest{}, fmt.Errorf("read exact commit marker: %w", err)
 	}
-	if err := requireRetention(markerRef.RetainUntil, state.Committed.Commit.RetainUntil, "commit marker"); err != nil {
-		return Manifest{}, err
+	if objectLockRequired(objects) {
+		if err := requireRetention(markerRef.RetainUntil, state.Committed.Commit.RetainUntil, "commit marker"); err != nil {
+			return Manifest{}, err
+		}
 	}
 	var marker commitMarker
 	if err := json.Unmarshal(markerBytes, &marker); err != nil {
@@ -80,8 +82,10 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if err != nil {
 		return Manifest{}, fmt.Errorf("read exact manifest version: %w", err)
 	}
-	if err := requireRetention(manifestRef.RetainUntil, state.Committed.Manifest.RetainUntil, "manifest"); err != nil {
-		return Manifest{}, err
+	if objectLockRequired(objects) {
+		if err := requireRetention(manifestRef.RetainUntil, state.Committed.Manifest.RetainUntil, "manifest"); err != nil {
+			return Manifest{}, err
+		}
 	}
 	if sha256Hex(manifestBytes) != state.Committed.ManifestSHA256 {
 		return Manifest{}, errors.New("manifest SHA-256 does not match commit decision")
@@ -96,9 +100,6 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 		manifest.SourceInstance != state.Committed.SourceInstance || manifest.FencingToken != state.Committed.FencingToken ||
 		!manifest.RetainUntil.Equal(state.Committed.Manifest.RetainUntil) || manifest.FileCount != len(manifest.Files) || len(manifest.Files) == 0 {
 		return Manifest{}, errors.New("manifest identity, generation, or file count does not match committed state")
-	}
-	if manifest.RetainUntil.Before(partitionEnd(state.PartitionDate).Add(366 * 24 * time.Hour)) {
-		return Manifest{}, errors.New("manifest retention is shorter than the 366-day archive policy")
 	}
 
 	destination, err = filepath.Abs(destination)
@@ -136,7 +137,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 			return Manifest{}, fmt.Errorf("manifest contains duplicate restore path %q", relative)
 		}
 		seen[relative] = struct{}{}
-		if entry.VersionID == "" || entry.Size < 0 || !isSHA256(entry.SHA256) {
+		if (objectLockRequired(objects) && entry.VersionID == "") || entry.Size < 0 || !isSHA256(entry.SHA256) {
 			return Manifest{}, fmt.Errorf("manifest has invalid object reference for %q", entry.Key)
 		}
 		if entry.RetainUntil.Before(manifest.RetainUntil) {
@@ -151,9 +152,11 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 			_ = body.Close()
 			return Manifest{}, fmt.Errorf("data object metadata does not match manifest for %q", entry.Key)
 		}
-		if err := requireRetention(actual.RetainUntil, entry.RetainUntil, "data object "+entry.Key); err != nil {
-			_ = body.Close()
-			return Manifest{}, err
+		if objectLockRequired(objects) {
+			if err := requireRetention(actual.RetainUntil, entry.RetainUntil, "data object "+entry.Key); err != nil {
+				_ = body.Close()
+				return Manifest{}, err
+			}
 		}
 
 		path := filepath.Join(stage, filepath.FromSlash(relative))
@@ -231,6 +234,11 @@ func requireRetention(actual, expected time.Time, label string) error {
 		return fmt.Errorf("%s Object Lock retention is missing or earlier than the committed reference", label)
 	}
 	return nil
+}
+
+func objectLockRequired(objects ObjectStore) bool {
+	policy, ok := objects.(ObjectRetentionPolicy)
+	return !ok || policy.ObjectLockEnabled()
 }
 
 func sameObjectVersion(a, b ObjectRef) bool {

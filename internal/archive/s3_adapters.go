@@ -19,6 +19,10 @@ type S3Objects struct {
 	Store *s3store.Store
 }
 
+func (s S3Objects) ObjectLockEnabled() bool {
+	return s.Store != nil && s.Store.ObjectLockEnabled()
+}
+
 func (s S3Objects) PutImmutable(ctx context.Context, key string, body io.Reader, size int64, sha256Hex string, retainUntil time.Time) (ObjectRef, error) {
 	ref, err := s.Store.PutImmutable(ctx, key, body, size, sha256Hex, retainUntil)
 	if errors.Is(err, s3store.ErrAlreadyExists) {
@@ -39,20 +43,28 @@ func (s S3Objects) Get(ctx context.Context, key, versionID string) (io.ReadClose
 }
 
 func (s S3Objects) VerifyCompletedMultipartObject(ctx context.Context, object ObjectRef, size int64, sha256Hex string, retainUntil time.Time) error {
-	if object.VersionID == "" {
+	if object.VersionID == "" && s.Store.ObjectLockEnabled() {
 		return errors.New("completed multipart object has no version ID")
 	}
-	actual, err := s.Store.HeadVersion(ctx, object.Key, object.VersionID)
+	var (
+		actual s3store.ObjectRef
+		err    error
+	)
+	if object.VersionID == "" {
+		actual, err = s.Store.Head(ctx, object.Key, "")
+	} else {
+		actual, err = s.Store.HeadVersion(ctx, object.Key, object.VersionID)
+	}
 	if err != nil {
 		return err
 	}
-	if actual.VersionID != object.VersionID || actual.ContentLength != size {
+	if (object.VersionID != "" && actual.VersionID != object.VersionID) || actual.ContentLength != size {
 		return errors.New("completed multipart object version or size does not match checkpoint")
 	}
 	if !strings.EqualFold(actual.SourceSHA256Hex, sha256Hex) {
 		return errors.New("completed multipart object SHA-256 metadata does not match checkpoint")
 	}
-	if actual.RetentionMode != "COMPLIANCE" || actual.RetainUntil.Before(retainUntil) {
+	if s.Store.ObjectLockEnabled() && (actual.RetentionMode != "COMPLIANCE" || actual.RetainUntil.Before(retainUntil)) {
 		return errors.New("completed multipart object is missing the requested COMPLIANCE retention")
 	}
 	return nil
@@ -152,8 +164,9 @@ func archiveObjectRef(ref s3store.ObjectRef, digest string, retainUntil time.Tim
 	}
 }
 
-// S3StateStore keeps the mutable partition state in a bucket without Object
-// Lock. S3 conditional writes provide the durable compare-and-swap primitive.
+// S3StateStore keeps mutable partition state under the partition-state/ prefix.
+// State objects must not receive per-object Object Lock retention, even when the
+// containing bucket has Object Lock enabled for archive objects.
 type S3StateStore struct {
 	Store *s3store.Store
 }

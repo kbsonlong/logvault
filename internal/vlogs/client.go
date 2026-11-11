@@ -86,6 +86,27 @@ func (c *Client) ListSnapshots(ctx context.Context) ([]string, error) {
 	return c.getPaths(ctx, "list snapshots", "/internal/partition/snapshot/list", nil)
 }
 
+// ListPartitions returns the UTC day partitions currently active in VictoriaLogs.
+func (c *Client) ListPartitions(ctx context.Context) ([]string, error) {
+	body, err := c.request(ctx, "list partitions", "/internal/partition/list", nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var partitions []string
+	if err := json.Unmarshal(body, &partitions); err != nil {
+		return nil, fmt.Errorf("VictoriaLogs list partitions: decode response: %w", err)
+	}
+	for _, partition := range partitions {
+		if len(partition) != 8 {
+			return nil, errors.New("VictoriaLogs list partitions: invalid partition date")
+		}
+		if _, err := time.Parse("20060102", partition); err != nil {
+			return nil, errors.New("VictoriaLogs list partitions: invalid partition date")
+		}
+	}
+	return partitions, nil
+}
+
 // DeleteSnapshot deletes a snapshot by the exact path returned by VictoriaLogs.
 func (c *Client) DeleteSnapshot(ctx context.Context, snapshotPath string) error {
 	if err := c.validateSnapshotPath(snapshotPath); err != nil {

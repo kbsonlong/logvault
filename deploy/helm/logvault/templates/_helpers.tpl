@@ -26,6 +26,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- .Values.archive.s3.endpoint -}}
 {{- else if .Values.minio.enabled -}}
 {{- printf "http://%s-minio:9000" (include "logvault.fullname" .) -}}
+{{- else if eq .Values.archive.s3.authMode "oidc" -}}
+{{- /* Empty endpoint selects the AWS S3 endpoint through the SDK default resolver. */ -}}
+{{- "" -}}
 {{- else -}}
 {{- fail "set archive.s3.endpoint when minio.enabled=false" -}}
 {{- end -}}

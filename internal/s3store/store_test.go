@@ -150,6 +150,24 @@ func TestPutImmutableSetsLockChecksumAndIfNoneMatch(t *testing.T) {
 	}
 }
 
+func TestPutImmutableCanDisableObjectLockWhileKeepingIntegrityChecks(t *testing.T) {
+	fake := &fakeAPI{}
+	disabled := false
+	store := newWithAPI(fake, Config{Bucket: "archive", Region: "us-east-1", ObjectLockEnabled: &disabled})
+	deadline := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	ref, err := store.PutImmutable(context.Background(), "archive/object", strings.NewReader("payload"), 7,
+		"239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5", deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fake.putInput.ObjectLockMode != "" || fake.putInput.ObjectLockRetainUntilDate != nil {
+		t.Fatal("disabled Object Lock was sent to S3")
+	}
+	if ref.VersionID == "" || ref.ChecksumSHA256 == "" || ref.SourceSHA256Hex == "" {
+		t.Fatalf("integrity metadata was not retained: %+v", ref)
+	}
+}
+
 func TestConditionalStateWrites(t *testing.T) {
 	fake := &fakeAPI{}
 	store := newWithAPI(fake, Config{Bucket: "state", Region: "us-east-1"})
@@ -271,6 +289,25 @@ func TestBeginMultipartRetentionAndDefaults(t *testing.T) {
 	}
 	if fake.createMultipartInput.ServerSideEncryption != types.ServerSideEncryptionAwsKms {
 		t.Fatal("multipart initiate omitted configured KMS encryption")
+	}
+}
+
+func TestBeginMultipartCanDisableObjectLock(t *testing.T) {
+	fake := &fakeAPI{}
+	disabled := false
+	store := newWithAPI(fake, Config{Bucket: "archive", Region: "us-east-1", ObjectLockEnabled: &disabled})
+	deadline := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	cp, err := store.BeginMultipart(context.Background(), MultipartOptions{
+		Key: "archive/object", Size: minMultipartPartSize, SHA256Hex: strings.Repeat("a", 64), RetainUntil: deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fake.createMultipartInput.ObjectLockMode != "" || fake.createMultipartInput.ObjectLockRetainUntilDate != nil {
+		t.Fatal("disabled Object Lock was sent to CreateMultipartUpload")
+	}
+	if cp.UploadID == "" || fake.createMultipartInput.Metadata["logvault-sha256"] == "" {
+		t.Fatal("multipart integrity metadata was not retained")
 	}
 }
 

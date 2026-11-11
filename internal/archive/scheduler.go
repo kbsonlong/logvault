@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -12,25 +13,34 @@ type PartitionArchiver interface {
 	Archive(ctx context.Context, partitionDate string) (State, error)
 }
 
+// PartitionLister returns the active UTC day partitions available from the
+// source. It lets the scheduler distinguish a missing day from an archive
+// failure.
+type PartitionLister interface {
+	ListPartitions(ctx context.Context) ([]string, error)
+}
+
 // Scheduler scans eligible UTC partitions and retries failed work. It does
 // not choose or compare VictoriaLogs sources; the configured Archiver remains
 // responsible for archiving from its local VictoriaLogs instance.
 type Scheduler struct {
-	Archiver          PartitionArchiver
-	StartDate         string
-	RunAt             time.Duration
-	ScheduleLocation  *time.Location
-	RetryAttempts     int
-	RetryBase         time.Duration
-	RetryMax          time.Duration
-	Clock             func() time.Time
-	Sleep             func(context.Context, time.Duration) error
-	OnFailure         func(partitionDate string, attempt int)
-	OnScheduleWarning func(utcRun, referenceRun time.Time)
-	Metrics           *SchedulerMetrics
+	Archiver             PartitionArchiver
+	Partitions           PartitionLister
+	StartDate            string
+	RunAt                time.Duration
+	ScheduleLocation     *time.Location
+	RetryAttempts        int
+	RetryBase            time.Duration
+	RetryMax             time.Duration
+	Clock                func() time.Time
+	Sleep                func(context.Context, time.Duration) error
+	OnFailure            func(partitionDate string, attempt int, err error)
+	OnPartitionListError func(error)
+	OnScheduleWarning    func(utcRun, referenceRun time.Time)
+	Metrics              *SchedulerMetrics
 }
 
-// Run performs a catch-up sweep immediately, then starts one sweep each day
+// Run performs an archive sweep immediately, then starts one sweep each day
 // at RunAt UTC. A retry that still fails is reported through OnFailure and is
 // retried by the next sweep; processing then continues with the next date.
 func (s *Scheduler) Run(ctx context.Context) error {
@@ -71,23 +81,56 @@ func (s *Scheduler) scheduleLocation() *time.Location {
 	return s.ScheduleLocation
 }
 
-// RunOnce scans all UTC dates through yesterday (N-1).
-// Already committed partitions and intentional standby skips are successful.
+// RunOnce archives active source partitions through yesterday (N-1). Without
+// StartDate it processes only yesterday; setting StartDate explicitly enables
+// a historical catch-up from that date. Missing calendar dates are skipped.
 func (s *Scheduler) RunOnce(ctx context.Context) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
-	start, _ := time.Parse("20060102", s.StartDate)
 	// On UTC date N, archive through the previous UTC date (N-1). VictoriaLogs
 	// names daily partitions by UTC date, so the scheduler uses that same
 	// boundary regardless of the process host's local timezone.
 	eligibleThrough := s.now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+	start := eligibleThrough
+	if s.StartDate != "" {
+		start, _ = time.Parse("20060102", s.StartDate)
+	}
 	if eligibleThrough.Before(start) {
 		return nil
 	}
+	var dates []string
+	if s.Partitions != nil {
+		available, err := s.Partitions.ListPartitions(ctx)
+		if err != nil {
+			if ctx.Err() == nil && s.OnPartitionListError != nil {
+				s.OnPartitionListError(err)
+			}
+			return fmt.Errorf("list VictoriaLogs partitions: %w", err)
+		}
+		seen := make(map[string]struct{}, len(available))
+		for _, value := range available {
+			if !validDate(value) {
+				return fmt.Errorf("VictoriaLogs returned invalid partition date %q", value)
+			}
+			partitionDate, _ := time.Parse("20060102", value)
+			if partitionDate.Before(start) || partitionDate.After(eligibleThrough) {
+				continue
+			}
+			if _, exists := seen[value]; exists {
+				continue
+			}
+			seen[value] = struct{}{}
+			dates = append(dates, value)
+		}
+		sort.Strings(dates)
+	} else {
+		for date := start; !date.After(eligibleThrough); date = date.AddDate(0, 0, 1) {
+			dates = append(dates, date.Format("20060102"))
+		}
+	}
 	var failures []error
-	for date := start; !date.After(eligibleThrough); date = date.AddDate(0, 0, 1) {
-		partitionDate := date.Format("20060102")
+	for _, partitionDate := range dates {
 		if err := s.archiveWithRetry(ctx, partitionDate); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -123,13 +166,13 @@ func (s *Scheduler) archiveWithRetry(ctx context.Context, partitionDate string) 
 		}
 		if errors.Is(err, ErrNeedsReconciliation) {
 			if s.OnFailure != nil {
-				s.OnFailure(partitionDate, attempt)
+				s.OnFailure(partitionDate, attempt, err)
 			}
 			return err
 		}
 		if attempt == s.RetryAttempts {
 			if s.OnFailure != nil {
-				s.OnFailure(partitionDate, attempt)
+				s.OnFailure(partitionDate, attempt, err)
 			}
 			return err
 		}
@@ -155,7 +198,7 @@ func (s *Scheduler) validate() error {
 	if s.Archiver == nil {
 		return errors.New("partition archiver is required")
 	}
-	if !validDate(s.StartDate) {
+	if s.StartDate != "" && !validDate(s.StartDate) {
 		return errors.New("scheduler start date must be a valid UTC YYYYMMDD date")
 	}
 	if s.RunAt < 0 || s.RunAt >= 24*time.Hour {

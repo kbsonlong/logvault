@@ -145,6 +145,8 @@ spec:
               value: {{ .Values.archive.s3.secretKey | quote }}
             - name: LOGVAULT_RETENTION_DAYS
               value: {{ .Values.archive.retentionDays | quote }}
+            - name: LOGVAULT_S3_OBJECT_LOCK_ENABLED
+              value: {{ .Values.archive.s3.objectLockEnabled | quote }}
           volumeMounts:
             - name: script
               mountPath: /scripts

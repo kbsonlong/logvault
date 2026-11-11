@@ -9,7 +9,7 @@ rtk docker compose up -d minio
 rtk docker compose --profile init run --rm minio-init
 ```
 
-初始化创建 `logvault-archive-local`（版本控制、Object Lock、默认 COMPLIANCE 保留 366 天）和独立可变的 `logvault-state-local`。应用身份仅用于列举、读取、写入对象和保留元数据，不具备删除或绕过保留权限。
+初始化创建单个 `logvault-archive-local` Bucket（Versioning；Object Lock 可选且不设默认保留规则）；默认 `LOGVAULT_S3_OBJECT_LOCK_ENABLED=false`，归档对象仍校验精确版本、大小和 SHA-256。开启开关后，归档对象按 `LOGVAULT_RETENTION_DAYS` 设置 COMPLIANCE 保留。`region=.../` 是归档前缀，`partition-state/` 是可变状态前缀。
 
 本地端点为 S3 `http://localhost:9000`、Console `http://localhost:9001`，区域 `us-east-1`。Compose 的测试凭证是公开开发默认值，只可用于本地 MinIO。检查服务：
 
@@ -39,7 +39,7 @@ LOGVAULT_MINIO_REGION=us-east-1 \
 rtk proxy go test -tags=integration ./internal/s3store/... ./internal/archive/... -count=1
 ```
 
-测试覆盖精确对象版本、SHA-256、Object Lock 保留、条件创建、multipart 恢复和 Archive State ETag CAS。由于测试对象有 COMPLIANCE 保留，应用身份不能提前删除；使用唯一测试身份，并在需要清理时确认后再移除整个本地数据卷。
+测试覆盖精确对象版本、SHA-256、可选 Object Lock 保留、条件创建、multipart 恢复和 Archive State ETag CAS。开启 Object Lock 的测试对象不能提前删除；使用唯一测试身份，并在需要清理时确认后再移除整个本地数据卷。
 
 运行常规检查：
 
@@ -51,13 +51,13 @@ rtk go build -o ./logvault ./cmd/logvault
 
 ## 3. S3 认证
 
-LogVault 使用 AWS SDK for Go v2 默认凭证链。生产可使用 EKS IRSA/Pod Identity、ECS/EC2 role；开发者可用 shared profile、IAM Identity Center/SSO 或临时环境凭证。推荐生产使用工作负载身份，不要创建长期 AK/SK Kubernetes Secret。`LOGVAULT_S3_ACCESS_KEY` 和 `LOGVAULT_S3_SECRET_KEY` 仅用于确实需要静态凭证的场景，并且必须成对设置；session token 可用于临时凭证。
+LogVault 使用 AWS SDK for Go v2 默认凭证链。生产可使用 EKS IRSA/OIDC、ECS/EC2 role；开发者可用 shared profile、IAM Identity Center/SSO 或临时环境凭证。推荐生产使用工作负载身份，不要创建长期 AK/SK Kubernetes Secret。`LOGVAULT_S3_ACCESS_KEY` 和 `LOGVAULT_S3_SECRET_KEY` 仅用于确实需要静态凭证的场景，并且必须成对设置；session token 可用于临时凭证。
 
 例如开发者可先运行 `aws sso login --profile audit-dev`，再设置 `AWS_PROFILE=audit-dev`、`AWS_REGION=us-east-1` 后执行命令。MinIO 场景另外配置 `LOGVAULT_S3_ENDPOINT`；凭证选择与 endpoint 相互独立。
 
 ## 4. 本地运行调度器
 
-开发环境可在单进程运行调度器。启动补扫会从起始日期处理到昨天；UTC 日期 N 每日处理 N-1。UTC 计划时刻映射到 `LOGVAULT_VICTORIALOGS_TIMEZONE` 后若跨到不同日历日期，进程会写 WARN 并置位 `logvault_archive_schedule_utc_date_mismatch` 指标。配置告警监控此指标。
+开发环境可在单进程运行调度器。默认只检查昨天，并通过 VictoriaLogs 分区列表跳过不存在的日期。只有设置可选的 `LOGVAULT_ARCHIVE_START_DATE` 时，才从该 UTC 日期补扫当前仍存在的历史分区。UTC 日期 N 每日处理 N-1。UTC 计划时刻映射到 `LOGVAULT_VICTORIALOGS_TIMEZONE` 后若跨到不同日历日期，进程会写 WARN 并置位 `logvault_archive_schedule_utc_date_mismatch` 指标。配置告警监控此指标。
 
 ```sh
 LOGVAULT_ARCHIVE_REGION=us-east-1 \
@@ -65,8 +65,7 @@ LOGVAULT_SOURCE_INSTANCE=local-victoria-logs \
 LOGVAULT_SNAPSHOT_ROOT=/path/to/victoria-logs/snapshots \
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428 \
 LOGVAULT_ARCHIVE_BUCKET=logvault-archive-local \
-LOGVAULT_STATE_BUCKET=logvault-state-local \
-LOGVAULT_ARCHIVE_START_DATE=20261001 \
+LOGVAULT_STATE_BUCKET=logvault-archive-local \
 LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00 \
 LOGVAULT_VICTORIALOGS_TIMEZONE=UTC \
 LOGVAULT_RETENTION_DAYS=366 \
@@ -94,14 +93,16 @@ LOGVAULT_ARCHIVE_TOPOLOGY=replicated # replicated 或 cluster
 LOGVAULT_ARCHIVE_LEADER_LEASE_ID=<同一归档拓扑候选副本共享的基名>
 LOGVAULT_SNAPSHOT_ROOT=<共享 PVC 内快照目录>
 LOGVAULT_VICTORIALOGS_URL=http://127.0.0.1:9428
+# 可选：仅在启动历史补扫时设置
 LOGVAULT_ARCHIVE_START_DATE=<YYYYMMDD>
 LOGVAULT_ARCHIVE_SCHEDULE_UTC=02:00
 LOGVAULT_VICTORIALOGS_TIMEZONE=<VictoriaLogs 实际 IANA 时区>
 LOGVAULT_ARCHIVE_REGION=<逻辑归档区域基名>
 LOGVAULT_SOURCE_INSTANCE=<稳定的逻辑来源标识基名>
-LOGVAULT_ARCHIVE_BUCKET=<Object Lock Bucket>
-LOGVAULT_STATE_BUCKET=<独立可变 Bucket>
+LOGVAULT_ARCHIVE_BUCKET=<启用 Versioning 的 Bucket>
+LOGVAULT_STATE_BUCKET=<与归档共用的 Bucket>
 LOGVAULT_RETENTION_DAYS=366
+LOGVAULT_S3_OBJECT_LOCK_ENABLED=false
 AWS_REGION=<S3 区域>
 LOGVAULT_S3_KMS_KEY_ID=<KMS key ARN>
 POD_NAME=<Downward API>
@@ -132,7 +133,7 @@ LOGVAULT_S3_ENDPOINT=http://localhost:9000 \
 LOGVAULT_S3_ACCESS_KEY=logvault-local \
 LOGVAULT_S3_SECRET_KEY=logvault-local-secret \
 LOGVAULT_ARCHIVE_BUCKET=logvault-archive-local \
-LOGVAULT_STATE_BUCKET=logvault-state-local \
+LOGVAULT_STATE_BUCKET=logvault-archive-local \
 rtk go run ./cmd/logvault restore \
   --partition '<partition-id-from-manifest-or-state>' \
   --destination /tmp/logvault-restore-output
@@ -154,7 +155,7 @@ LOGVAULT_MINIO_REGION=us-east-1 \
 rtk proxy bash scripts/test-victorialogs-restore-drill.sh
 ```
 
-脚本会清理 VictoriaLogs 容器和临时目录。MinIO Archive Bucket 使用 COMPLIANCE 保留，测试对象不能由应用账号提前删除。演练证明 pinned 本地版本的 snapshot-to-S3-to-restore-to-query 流程，不代替对生产 VictoriaLogs 版本、AWS Object Lock/IAM、PVC 权限和 Kubernetes 故障切换的验收。
+脚本会清理 VictoriaLogs 容器和临时目录。MinIO Archive Bucket 默认不强制 Object Lock；开启 `LOGVAULT_S3_OBJECT_LOCK_ENABLED=true` 时，测试对象使用 COMPLIANCE 保留且不能由应用账号提前删除。演练证明 pinned 本地版本的 snapshot-to-S3-to-restore-to-query 流程，不代替对生产 VictoriaLogs 版本、AWS Object Lock/IAM、PVC 权限和 Kubernetes 故障切换的验收。
 
 ## 9. 停止或重置 MinIO
 

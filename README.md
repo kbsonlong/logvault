@@ -1,11 +1,11 @@
 # LogVault — PCI DSS 审计日志归档平台设计文档
 
 **项目名称：** LogVault  
-**项目定位：** 基于 VictoriaLogs 和 Amazon S3 Object Lock 的安全审计日志归档平台  
+**项目定位：** 基于 VictoriaLogs 和 Amazon S3 的安全审计日志归档平台，支持可选的 S3 Object Lock
 **版本：** 1.2  
 **部署区域：** 美国、新加坡、香港  
 **在线日志保留：** 至少 93 天  
-**正式归档保留：** 至少 366 天  
+**归档保留：** 由 `LOGVAULT_RETENTION_DAYS` 配置，必须为正整数
 **归档策略：** 两个 VictoriaLogs Single 在线双写，每个 Region 每天一份正式 S3 归档  
 **任务互斥：** Kubernetes Lease  
 **适用场景：** PCI DSS 安全审计、日志留存、不可篡改归档和灾难恢复
@@ -16,13 +16,13 @@
 
 组件职责、数据流、状态机、故障语义和开发步骤见[整体架构与开发指南](docs/architecture.md)。
 
-`internal/archive` 提供归档状态机、清单、提交修复和 UTC N-1 调度器；`internal/s3store` 提供带 Object Lock 的对象写入、状态 CAS、可恢复 multipart 和限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供 Archive leader Lease 和按分区互斥 Lease。`archive --schedule` 内的选主与调度接入代码已实现，完整 Kubernetes/IAM 部署仍需按目标集群验收。RBAC 示例见 `deploy/archive-worker-rbac.yaml`。
+`internal/archive` 提供归档状态机、清单、提交修复和 UTC N-1 调度器；`internal/s3store` 提供可选 Object Lock 的对象写入、状态 CAS、可恢复 multipart 和限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供 Archive leader Lease 和按分区互斥 Lease。`archive --schedule` 内的选主与调度接入代码已实现，完整 Kubernetes/IAM 部署仍需按目标集群验收。RBAC 示例见 `deploy/archive-worker-rbac.yaml`。
 
-`logvault archive --partition YYYYMMDD` 保留为单次手动归档入口。生产中每个 VictoriaLogs Pod 内运行一个独立的 Archive 容器，执行 `logvault archive --schedule`；所有副本竞争同一个 Kubernetes leader Lease。只有本地 VictoriaLogs `/metrics` 健康且获得 Lease 的 archive 进程，才按 UTC 日期 N 归档到 N-1，并在启动时补扫、对失败分区退避重试。Standby 不运行调度或归档；Lease 丢失或本地 VictoriaLogs 不健康时，leader 取消当前任务并释放 Lease。Archive 容器挂载本地快照 PVC，并通过工作负载身份获得 S3、状态 Bucket 和 Kubernetes Lease 权限。单独的 Archive Controller Deployment 不再需要。
+`logvault archive --partition YYYYMMDD` 保留为单次手动归档入口。生产中每个 VictoriaLogs Pod 内运行一个独立的 Archive 容器，执行 `logvault archive --schedule`；所有副本竞争同一个 Kubernetes leader Lease。只有本地 VictoriaLogs `/metrics` 健康且获得 Lease 的 archive 进程，才归档 UTC 日期 N-1。常规调度只处理前一天且确实存在的分区；显式配置 `LOGVAULT_ARCHIVE_START_DATE` 才会从指定日期补扫已有分区。对失败分区退避重试。Standby 不运行调度或归档；Lease 丢失或本地 VictoriaLogs 不健康时，leader 取消当前任务并释放 Lease。Archive 容器挂载本地快照 PVC，并通过工作负载身份获得 S3、状态 Bucket 和 Kubernetes Lease 权限。单独的 Archive Controller Deployment 不再需要。
 
 当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
-快照文件小于 `LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES`（默认 5 MiB）时使用单次 PutObject，避免大量小文件承担 multipart 的多次 S3 请求；达到阈值的文件使用可恢复 multipart。分区状态对已完成对象引用按 `LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS`（默认 100 个）批量 CAS 保存，multipart 的 Upload ID 和分片进度仍在每片后立即保存。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率；`LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` 限制一次归档任务中的快照读取、源文件哈希、multipart 分片校验/上传读取和 S3 对象复核读取，设为 `0` 表示不限速。两项限速都只在当前进程/任务内生效，不提供跨多副本的全局带宽配额。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
+快照文件小于 `LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES`（默认 5 MiB）时使用单次 PutObject，避免大量小文件承担 multipart 的多次 S3 请求；达到阈值的文件使用可恢复 multipart。分区状态对已完成对象引用按 `LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS`（默认 100 个）批量 CAS 保存，multipart 的 Upload ID 和分片进度仍在每片后立即保存。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率；`LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` 限制一次归档任务中的快照读取、源文件哈希、multipart 分片校验/上传读取和 S3 对象复核读取，设为 `0` 表示不限速。两项限速都只在当前进程/任务内生效，不提供跨多副本的全局带宽配额。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。无论单次上传还是 multipart，都会保留 SHA-256 和上传后对象校验。
 
 `archive.DownloadCommittedArchive` 和 `logvault restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
 
@@ -42,7 +42,7 @@ LogVault 负责将 VictoriaLogs 在线日志安全地归档到 Amazon S3，并�
 2. Vector Agent 将相同日志双写到两个 Single。
 3. 两个 Single 都至少保留 93 天在线日志，但 S3 只保留一份逻辑上的正式归档。
 4. 每日归档任务具备互斥、幂等、失败重试和故障接管能力。
-5. 归档对象使用 S3 Object Lock 保护，避免普通运维账号提前删除。
+5. 归档对象通过版本、精确对象引用和 SHA-256 校验保证可追溯；需要合规留存时可启用 S3 Object Lock。
 6. 每个正式归档都可以验证文件清单、校验和、来源和留存期限。
 7. 归档任务失败时不清理唯一可恢复的临时快照。
 8. 定期执行恢复演练，验证审计日志可恢复、可查询。
@@ -70,7 +70,7 @@ LogVault 负责将 VictoriaLogs 在线日志安全地归档到 Amazon S3，并�
                    N-1 调度与归档
            本地快照 -> 校验 -> S3 上传/提交
                            |
-              S3 Object Lock + State Bucket
+              S3 Archive Bucket + State Bucket
                            |
                   manifest.json / commit.json
                            |
@@ -86,21 +86,21 @@ LogVault 负责将 VictoriaLogs 在线日志安全地归档到 Amazon S3，并�
 | LogVault Archive | 在独立容器中运行 `logvault archive --schedule`；与 VictoriaLogs 共用 Pod 和 PVC，负责健康检查、选主、调度、本地快照、哈希、上传和提交 |
 | Kubernetes leader Lease | 在 Archive 进程间确定唯一调度与归档 leader |
 | Kubernetes partition Lease | 控制每个分区归档任务的互斥执行权，避免重复提交 |
-| S3 Object Lock | 保护已归档对象在保留期内不被提前删除 |
+| S3 Object Lock（可选） | 在目标 Bucket 支持时保护已归档对象在保留期内不被提前删除 |
 | Manifest | 记录分区、文件清单、大小、SHA-256、来源和留存期限 |
 | Audit Monitor | 监控归档失败、Lease/调度状态、Vector 双写告警和恢复演练；Vector 采集完整性由 Vector 到 VictoriaLogs 的链路负责 |
 
 多个 VictoriaLogs Single 是独立实例，不具备自动跨实例数据复制协议。LogVault 不负责证明 Vector 到 VictoriaLogs 的采集完整性；当次归档内容来自持有 leader Lease 的健康 Archive 容器所在实例。部署方应通过 Vector 和 VictoriaLogs 自身的监控评估双写状态。
 
-## 3. PCI DSS 留存策略
+## 3. 留存策略配置
 
-LogVault 按 PCI DSS v4.0.1 Requirement 10.5.1 的留存目标设计：
+LogVault 不强制固定的规范保留期。部署通过 `LOGVAULT_RETENTION_DAYS` 设置归档天数；PCI DSS、功能验证等环境分别按自身策略配置。
 
 - 审计日志至少保留 12 个月。
 - 最近 3 个月的日志必须立即可供分析。
 - 在线查询层至少保留 93 天，为自然月长度差异留出余量；归档恢复能力不能替代这项在线可用性要求。
-- S3 对象的 Object Lock 截止时间不得早于对应 UTC 分区结束时间加 366 天，确保覆盖至少 12 个月的审计日志历史。
-- 归档开启 Object Lock Compliance Mode。
+- `LOGVAULT_RETENTION_DAYS` 写入 Manifest 和状态记录；当 `LOGVAULT_S3_OBJECT_LOCK_ENABLED=true` 时，S3 对象的 Object Lock 截止时间按 UTC 分区结束时间计算并校验 Compliance Mode。
+- 默认 `LOGVAULT_S3_OBJECT_LOCK_ENABLED=false`，此时仍校验 SHA-256、对象大小和精确 Version ID，但 S3 不强制 retention。删除保护依赖 IAM、Bucket Policy、Versioning 和运维控制。
 - 每个归档分区都有独立清单、完整性验证结果和提交记录。
 - 归档恢复必须经过校验，并保留演练证据。
 
@@ -133,7 +133,7 @@ StatefulSet Pod
 
 多个 Archive 容器共享一个 leader Lease。每个实例先确认本地 VictoriaLogs `/metrics` 可响应，再竞争选主；健康的 Lease holder 在同一 Pod 内运行 N-1 调度器，使用 VictoriaLogs 官方分区快照 API 创建快照，并从共享 PVC 读取、校验和上传文件。快照字节留在 Archive 容器所在 Pod，不经过 HTTP 文件 API。Standby 不运行调度或归档；leader 不健康或 Lease 丢失时会取消归档，新 leader 从 State Bucket 恢复未完成 attempt。
 
-生产 Archive 容器执行 `logvault archive --schedule`，设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true`，并配置相同的 UTC schedule、N-1 起始日期、Bucket、KMS、退避参数。通过 Downward API 注入 `POD_NAME` 和 `POD_NAMESPACE`，挂载本地快照 PVC，并授予 namespaced Lease RBAC。健康 leader 在该进程内运行 scheduler 和归档服务；不需要 headless peer Service 或独立 Controller。平台还需配置 Secret、网络策略和工作负载身份，并验证 Pod 故障恢复。
+生产 Archive 容器执行 `logvault archive --schedule`，设置 `LOGVAULT_ARCHIVE_LEADER_ELECTION=true`，并配置相同的 UTC schedule、Bucket、KMS、退避参数。仅在需要历史补扫时设置 `LOGVAULT_ARCHIVE_START_DATE`。通过 Downward API 注入 `POD_NAME` 和 `POD_NAMESPACE`，挂载本地快照 PVC，并授予 namespaced Lease RBAC。健康 leader 在该进程内运行 scheduler 和归档服务；不需要 headless peer Service 或独立 Controller。平台还需配置 Secret、网络策略和工作负载身份，并验证 Pod 故障恢复。
 
 ### 4.2 约束
 
@@ -267,7 +267,7 @@ Lease 解决的是任务协调，不是 S3 的事务锁。
 
 每个任务必须有稳定的 `partition_id`（Region + UTC 日期）、每个逻辑归档尝试唯一的 `attempt_id`、每次获取或接管 Lease 时递增的 `fencing_token`，以及每次正式归档发布时递增的 `archive_generation`。进程重启或 Lease 接管若继续已有快照或 multipart checkpoint，应沿用该逻辑 attempt 的 ID；没有可恢复进度的新尝试才生成新 ID。成功获取 partition Lease 后，leader Archive 进程还必须通过状态存储条件更新登记当前 `active_attempt_id` 和 `fencing_token`。每个 attempt 只能写入自己的不可变 S3 前缀，例如 `partition=YYYYMMDD/attempt=<attempt_id>/data/`，不得写入可被其他 attempt 覆盖的数据 Key。
 
-正式提交由状态存储的条件更新决定：仅当 `active_attempt_id`、`fencing_token` 和当前 `committed_generation` 都与预期值相同、没有其它 `pending_commit`，且任务是合法的首次提交或允许的迟到数据补档时，才可写入提交决定。被接管的旧任务即使恢复运行，也无法通过该条件更新。DynamoDB 可作为生产状态存储候选，通过条件表达式实现该栅栏；Lease 仍负责减少并发工作，不能代替条件更新。当前代码使用独立可变 S3 Bucket 和 ETag 条件写入，并已在本地 MinIO 验证 CAS；这只验证适配器行为，不代表已完成目标集群的多副本故障、账号权限和灾备验收。
+正式提交由状态存储的条件更新决定：仅当 `active_attempt_id`、`fencing_token` 和当前 `committed_generation` 都与预期值相同、没有其它 `pending_commit`，且任务是合法的首次提交或允许的迟到数据补档时，才可写入提交决定。被接管的旧任务即使恢复运行，也无法通过该条件更新。DynamoDB 可作为生产状态存储候选，通过条件表达式实现该栅栏；Lease 仍负责减少并发工作，不能代替条件更新。当前代码使用 S3 `partition-state/` 前缀和 ETag 条件写入；状态可与归档共用 Bucket，但 Bucket 不应配置默认 Object Lock 保留，以免状态对象被锁定。此前本地 MinIO 验证只覆盖适配器 CAS 行为，不代表已完成目标集群的多副本故障、账号权限和灾备验收。
 
 ## 7. LogVault 归档状态机
 
@@ -294,7 +294,7 @@ Lease 解决的是任务协调，不是 S3 的事务锁。
 
 不允许仅因 S3 上传成功就标记归档完成。
 
-## 8. S3 Bucket 与 Object Lock
+## 8. S3 Bucket 与可选 Object Lock
 
 ### 8.1 Bucket 规划
 
@@ -309,7 +309,6 @@ pci-vlogs-archive-hk
 启用：
 
 - S3 Versioning
-- S3 Object Lock
 - SSE-KMS
 - CloudTrail S3 Data Events
 - 严格的 IAM 最小权限
@@ -331,11 +330,11 @@ s3://pci-vlogs-archive-sg/
 
 ### 8.3 Object Lock 策略
 
-正式审计归档建议使用 Compliance Mode。每个对象的 `retain-until` 必须不早于其 UTC 分区结束时间加 366 天；在上传时设置并在提交前逐对象验证，不能只按上传时间简单设置固定天数。
+`LOGVAULT_S3_OBJECT_LOCK_ENABLED=false` 时不发送 Object Lock 请求，也不要求 Bucket 配置 Object Lock；上传后仍复核精确版本、大小、SHA-256 和 Manifest。`LOGVAULT_S3_OBJECT_LOCK_ENABLED=true` 时，目标 Bucket 必须启用 Object Lock，归档对象使用 Compliance Mode，每个对象的 `retain-until` 按 `LOGVAULT_RETENTION_DAYS` 计算并在提交前逐对象验证。环境可设置不同天数，生命周期规则应只匹配归档对象前缀。
 
 注意：
 
-- Object Lock 保护对象版本，但不阻止应用重复上传相同逻辑归档。
+- Object Lock 保护对象版本，但不阻止应用重复上传相同逻辑归档；关闭 Object Lock 时，重复上传和删除保护由 IAM、Bucket Policy、Versioning 和运维流程承担。
 - 不允许通过覆盖对象来回滚归档。
 - KMS Key 必须具有独立管理和恢复策略。
 - 正式归档的对象版本 ID、加密方式和留存期限应记录到清单或审计记录中。
@@ -347,7 +346,7 @@ s3://pci-vlogs-archive-sg/
 
 采用 UTC 日期分区，建议每天 UTC 02:00 处理前一天的数据。若配置的 VictoriaLogs 时区与下一个 UTC 调度时刻落在不同日历日，archive 进程会输出 WARN 并将 `logvault_archive_schedule_utc_date_mismatch` 置为 1；应配置告警，提醒管理员核对 UTC 调度时间和迟到日志策略。
 
-调度器使用 UTC 日期边界：在 UTC 日期 N 运行时，归档 VictoriaLogs 的 N-1 日分区；例如每天 UTC 02:00 运行会归档前一个 UTC 日。启动补扫同样只处理到昨天为止，已提交日期由归档状态幂等跳过。VictoriaLogs 配置时区不改变分区计算，但跨日配置会触发上述 WARN 和指标。若 Vector 延迟发送带旧事件时间的日志，且该日志在旧分区快照完成后才进入 VictoriaLogs，它仍属于旧分区，N-1 调度不会自动把它挪到新分区；需要由上游延迟上限、归档运行时间及迟到数据补档策略共同覆盖这一边界。
+调度器使用 UTC 日期边界：在 UTC 日期 N 运行时，归档 VictoriaLogs 的 N-1 日分区；例如每天 UTC 02:00 运行会归档前一个 UTC 日。常规调度只处理当天之前最近一个且实际存在的分区；设置 `LOGVAULT_ARCHIVE_START_DATE` 才会补扫该日到昨天之间当前存在的分区。VictoriaLogs 配置时区不改变分区计算，但跨日配置会触发上述 WARN 和指标。若 Vector 延迟发送带旧事件时间的日志，且该日志在旧分区快照完成后才进入 VictoriaLogs，它仍属于旧分区，N-1 调度不会自动把它挪到新分区；需要由上游延迟上限、归档运行时间及迟到数据补档策略共同覆盖这一边界。
 
 如果归档后仍有迟到日志进入该日期分区，当前 LogVault 不会自动识别或替换已提交归档。应由管理员按独立运维流程评估并执行补档；普通调度会保留现有权威提交。
 
@@ -360,7 +359,7 @@ s3://pci-vlogs-archive-sg/
 3. 对未提交日期使用当前 Lease holder 所在 Pod 的本地 VictoriaLogs，不进行 A/B 采集覆盖证明。若接管来源相同，复用可访问的快照和 multipart checkpoint；若来源不同，则旧快照位于另一块 PVC，先记录 superseded attempt 并清理未完成 MPU，再创建新 attempt。
 4. 通过状态存储条件更新递增 `fencing_token`、登记 `active_attempt_id`，读取 `committed_generation` 并计算目标 `archive_generation`。
 5. 调用 VictoriaLogs 快照 API 并记录返回的快照路径。
-6. 将快照文件上传到该 attempt 专属的 S3 前缀；上传时应用 Object Lock 留存设置。
+6. 将快照文件上传到该 attempt 专属的 S3 前缀；仅在 `LOGVAULT_S3_OBJECT_LOCK_ENABLED=true` 时应用 Object Lock 留存设置。
 7. 计算本地 SHA-256，读取 S3 指定对象版本并复核内容或校验和，记录 Key、大小、SHA-256、版本 ID 和留存截止时间。
 8. 在 attempt 前缀写入不可变 Manifest，并记录其版本 ID 和 SHA-256。
 9. 通过状态存储条件更新确认 `active_attempt_id`、`fencing_token` 和当前 `committed_generation` 仍与本次任务预期相同、没有其他待发布提交，并且本次是首次归档或符合迟到数据补档策略；将获胜 attempt 与目标 `archive_generation`、Manifest 引用写入 `pending_commit`，状态进入 `COMMIT_DECIDED`；原权威指针保持不变。
@@ -369,7 +368,7 @@ s3://pci-vlogs-archive-sg/
 12. 删除 VictoriaLogs 临时快照；失败时保留清理待办，不改变已提交状态。
 13. 释放 Lease，保存操作记录和执行结果。
 
-快照文件采用可恢复 multipart：分区状态持久化每个文件的对象 Key、Upload ID、校验和、分片大小和已确认分片；任务接管后先向 S3 列出实际分片，再只传缺失分片，并在每片成功后通过状态存储 CAS 保存进度。若 S3 已完成对象而进程尚未更新状态，接管者读取对象并复核大小和 SHA-256 后清除过期 checkpoint。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的上传速率，该实例的 multipart 上传共享限速器；它不是跨 Archive 副本的全局带宽配额。归档和状态 Bucket 必须分离，避免状态 CAS 产生大量长期锁定的旧版本。
+达到 multipart 阈值的快照文件采用可恢复 multipart：分区状态持久化每个文件的对象 Key、Upload ID、校验和、分片大小和已确认分片；任务接管后先向 S3 列出实际分片，再只传缺失分片，并在每片成功后通过状态存储 CAS 保存进度。小文件走单次 PutObject，但同样执行上传后大小和 SHA-256 校验。已完成对象引用按批次保存，任务结束时强制刷新最后一批；若 S3 已完成对象而进程尚未更新状态，接管者读取对象并复核大小和 SHA-256 后清除过期 checkpoint。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的上传速率，该实例的 multipart 上传共享限速器；它不是跨 Archive 副本的全局带宽配额。归档和状态 Bucket 必须分离，避免状态 CAS 产生大量长期锁定的旧版本。
 
 第 8 步提交决定之前的任一步骤失败时：
 
@@ -398,7 +397,7 @@ s3://pci-vlogs-archive-sg/
 }
 ```
 
-实际清单还应包含来源 VictoriaLogs 实例、每个文件的 S3 Key、大小、SHA-256、对象版本 ID 和精确的 Object Lock 留存截止时间。`verified` 表示快照文件与 S3 对象版本校验通过，不代表上游采集完整。
+实际清单还应包含来源 VictoriaLogs 实例、每个文件的 S3 Key、大小、SHA-256、对象版本 ID；启用 Object Lock 时再记录精确的留存截止时间。`verified` 表示快照文件与 S3 对象版本校验通过，不代表上游采集完整。
 
 ### 10.2 Commit 规则
 
@@ -409,7 +408,7 @@ s3://pci-vlogs-archive-sg/
 - SHA-256 校验通过。
 - 状态存储中的 `archive_generation`、`fencing_token` 和获胜 `attempt_id` 与该 Manifest 一致。
 - Manifest 和数据对象的精确版本及保留期限均已记录。
-- Object Lock 留存策略符合要求。
+- 若启用 Object Lock，留存策略符合要求；关闭时，IAM、Bucket Policy 和 Versioning 保护已评估。
 
 `commit.json` 位于 attempt 专属前缀，应包含 Region、分区日期、`archive_generation`、`fencing_token`、attempt ID、Manifest Key、Manifest 版本 ID 和 SHA-256，并以条件创建写入。Bucket 策略必须拒绝对提交标记的覆盖和删除；S3 版本控制下若创建删除标记会改变普通 Key 读取结果，因此状态存储和恢复端都必须使用对象版本 ID。
 
@@ -419,14 +418,14 @@ S3 不提供跨多个对象的事务。因此 LogVault 必须依赖明确的提�
 
 ## 11. Archive leader 调度与 IAM 权限
 
-每个 VictoriaLogs storage Pod 的 Archive 容器都运行本地健康检查和 Kubernetes Lease 竞争。只有健康且持有 leader Lease 的 Archive 进程才启动 N-1 scheduler；其余实例不归档。Archive 与 VictoriaLogs 主容器共享 Pod ServiceAccount，因此 EKS Pod Identity/IRSA 通常也是 Pod 级信任边界，不能视为容器间隔离。若要求容器级凭证隔离，需设计独立凭证投递并验证 VictoriaLogs 主容器无法读取 Archive 凭证。
+每个 VictoriaLogs storage Pod 的 Archive 容器都运行本地健康检查和 Kubernetes Lease 竞争。只有健康且持有 leader Lease 的 Archive 进程才启动 N-1 scheduler；其余实例不归档。Archive 与 VictoriaLogs 主容器共享 Pod ServiceAccount，因此 EKS IRSA 通常也是 Pod 级信任边界，不能视为容器间隔离。若要求容器级凭证隔离，需设计独立凭证投递并验证 VictoriaLogs 主容器无法读取 Archive 凭证。
 
 建议权限边界：
 
 - 只能访问所在 Region 的归档 Bucket。
 - 只能写入指定归档前缀。
 - 不允许删除正式归档对象。
-- 不允许修改或关闭 Object Lock。
+- 启用 Object Lock 时，不允许修改或关闭 Object Lock；关闭时依赖 IAM、Bucket Policy、Versioning 和运维控制。
 - 不允许访问其他业务 Bucket。
 - 归档状态更新权限应与对象上传权限分离。
 - Lease 的 `get`、`create`、`update` 权限授予 Archive ServiceAccount，限定在 VictoriaLogs namespace。
@@ -438,7 +437,7 @@ leader Archive 通过本地文件系统读取快照，并使用工作负载身�
 ## 12. 恢复流程
 
 1. 根据状态存储中的 `committed_generation` 查找该 generation 的 attempt 与 `commit.json`，选择分区的精确归档版本。
-2. 验证提交标记、Manifest、对象版本、Object Lock 截止时间和 SHA-256。
+2. 验证提交标记、Manifest、对象版本和 SHA-256；启用 Object Lock 时再验证截止时间。
 3. 下载到隔离恢复环境。
 4. 验证文件清单和完整性。
 5. 使用记录在 Manifest 中的兼容 VictoriaLogs 版本，在隔离数据目录恢复分区。
@@ -502,7 +501,7 @@ leader Archive 通过本地文件系统读取快照，并使用工作负载身�
 - [ ] `COMMIT_DECIDED` 后进程退出，接管者可补完同一提交；提交标记缺失或状态落后均可修复。
 - [ ] Lease 失效的旧 attempt 只能写自己的前缀，不能提交或覆盖新 `archive_generation`。
 - [ ] `commit.json`、Manifest 和数据对象版本均无法被普通归档身份覆盖或删除。
-- [ ] Object Lock 留存策略通过验证。
+- [ ] Object Lock 开关与 Bucket 配置一致，启用时留存策略通过验证。
 
 ### 恢复与审计
 
@@ -523,7 +522,7 @@ LogVault 采用：
 - **归档来源：** 持有 leader Lease 且本地 VictoriaLogs 健康的 Archive 容器所在实例。
 - **互斥：** Kubernetes Lease。
 - **幂等：** 持久化分区状态 + 唯一 attempt ID + 单调 fencing token / archive generation + 条件提交。
-- **防篡改：** S3 Object Lock Compliance Mode。
+- **完整性与追溯：** S3 Versioning、精确对象版本和 SHA-256；可选 S3 Object Lock Compliance Mode 提供额外删除保护。
 - **恢复：** Manifest + SHA-256 + 分区恢复验证。
 
 Kubernetes leader Lease 负责选出唯一执行归档的 Archive 进程，partition Lease 与状态 CAS 负责分区互斥和提交栅栏；它们不证明 Vector→VictoriaLogs 的采集完整性。LogVault 的保证边界是：健康 leader 从本地 VictoriaLogs 生成快照，将快照对象完整上传、校验并提交到 S3。上线前必须批准数值化 RPO/RTO，并通过故障注入和超过在线保留期的恢复演练验证。

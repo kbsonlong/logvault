@@ -117,13 +117,12 @@ func TestParseConfigRejectsUnsafeOrIncompleteSettings(t *testing.T) {
 		name   string
 		change func(map[string]string)
 	}{
-		{"same buckets", func(env map[string]string) { env["LOGVAULT_STATE_BUCKET"] = env["LOGVAULT_ARCHIVE_BUCKET"] }},
 		{"access key without secret", func(env map[string]string) { env["LOGVAULT_S3_ACCESS_KEY"] = "access" }},
 		{"secret without access key", func(env map[string]string) { env["LOGVAULT_S3_SECRET_KEY"] = "super-secret-value" }},
 		{"invalid upload rate", func(env map[string]string) { env["LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND"] = "0" }},
 		{"invalid local read rate", func(env map[string]string) { env["LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND"] = "-1" }},
 		{"non-integer retention", func(env map[string]string) { env["LOGVAULT_RETENTION_DAYS"] = "365.5" }},
-		{"short retention", func(env map[string]string) { env["LOGVAULT_RETENTION_DAYS"] = "365" }},
+		{"zero retention", func(env map[string]string) { env["LOGVAULT_RETENTION_DAYS"] = "0" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,10 +168,35 @@ func TestParseConfigArchiveUploadPerformanceOptions(t *testing.T) {
 	if cfg.multipartThreshold != 10485760 || cfg.statePersistEveryObjects != 250 {
 		t.Fatalf("unexpected archive performance options: threshold=%d batch=%d", cfg.multipartThreshold, cfg.statePersistEveryObjects)
 	}
-	invalid := testEnv()
-	invalid["LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS"] = "-1"
-	if _, err := parseWithEnv(invalid, "--partition=20240101"); err == nil {
-		t.Fatal("parseConfig accepted negative state persist batch")
+
+	for key, value := range map[string]string{
+		"LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS": "-1",
+	} {
+		values := testEnv()
+		values[key] = value
+		if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
+			t.Fatalf("parseConfig accepted invalid %s=%s", key, value)
+		}
+	}
+}
+
+func TestParseConfigObjectLockSwitch(t *testing.T) {
+	env := testEnv()
+	cfg, err := parseWithEnv(env, "--partition=20240101")
+	if err != nil {
+		t.Fatalf("parse default object lock setting: %v", err)
+	}
+	if cfg.objectLockEnabled {
+		t.Fatal("Object Lock should be disabled by default for command deployments")
+	}
+	env["LOGVAULT_S3_OBJECT_LOCK_ENABLED"] = "true"
+	cfg, err = parseWithEnv(env, "--partition=20240101")
+	if err != nil || !cfg.objectLockEnabled {
+		t.Fatalf("parse enabled object lock setting: config=%+v error=%v", cfg, err)
+	}
+	env["LOGVAULT_S3_OBJECT_LOCK_ENABLED"] = "invalid"
+	if _, err := parseWithEnv(env, "--partition=20240101"); err == nil || !strings.Contains(err.Error(), "LOGVAULT_S3_OBJECT_LOCK_ENABLED") {
+		t.Fatalf("invalid object lock setting error = %v", err)
 	}
 }
 
@@ -238,10 +262,6 @@ func TestParseConfigScheduleMode(t *testing.T) {
 		name  string
 		setup func(map[string]string) []string
 	}{
-		{"missing start date", func(values map[string]string) []string {
-			delete(values, "LOGVAULT_ARCHIVE_START_DATE")
-			return []string{"--schedule"}
-		}},
 		{"invalid start date", func(values map[string]string) []string {
 			values["LOGVAULT_ARCHIVE_START_DATE"] = "20260230"
 			return []string{"--schedule"}

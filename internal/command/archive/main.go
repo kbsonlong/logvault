@@ -47,10 +47,11 @@ type config struct {
 	secretKey                 string
 	sessionToken              string
 	kmsKeyID                  string
-	multipartThreshold        int64
-	statePersistEveryObjects  int
+	objectLockEnabled         bool
 	uploadRate                int64
 	localReadRate             int64
+	multipartThreshold        int64
+	statePersistEveryObjects  int
 	retentionDays             int
 	topology                  string
 	namespace                 string
@@ -91,6 +92,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		AccessKeyID: cfg.accessKey, SecretAccessKey: cfg.secretKey,
 		SessionToken: cfg.sessionToken, ForcePathStyle: cfg.s3Endpoint != "",
 		KMSKeyID: cfg.kmsKeyID, UploadBytesPerSecond: cfg.uploadRate,
+		ObjectLockEnabled: &cfg.objectLockEnabled,
 	})
 	if err != nil {
 		return errors.New("configure archive object store")
@@ -135,7 +137,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	if cfg.schedule {
 		metrics := &archive.SchedulerMetrics{}
 		scheduler := archive.Scheduler{
-			Archiver: archiver, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
+			Archiver: archiver, Partitions: source, StartDate: cfg.startDate, RunAt: cfg.scheduleRunAt,
 			ScheduleLocation: cfg.scheduleReferenceLocation,
 			RetryAttempts:    cfg.retryAttempts, RetryBase: cfg.retryBase, RetryMax: cfg.retryMax,
 			Metrics: metrics,
@@ -143,8 +145,11 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 				fmt.Fprintf(os.Stderr, "logvault archive: WARN scheduled run crosses UTC date boundary: schedule_utc=%s utc_date=%s victorialogs_timezone=%s victorialogs_date=%s; confirm timezone and late-arrival policy\n",
 					utcRun.Format(time.RFC3339), utcRun.Format("20060102"), referenceRun.Location().String(), referenceRun.Format("20060102"))
 			},
-			OnFailure: func(partitionDate string, attempts int) {
-				fmt.Fprintf(os.Stderr, "logvault archive: scheduled partition %s failed after %d attempt(s)\n", partitionDate, attempts)
+			OnPartitionListError: func(err error) {
+				log.Printf("logvault archive: failed to list VictoriaLogs partitions: %v", err)
+			},
+			OnFailure: func(partitionDate string, attempts int, cause error) {
+				fmt.Fprintf(os.Stderr, "logvault archive: scheduled partition %s failed after %d attempt(s): %v\n", partitionDate, attempts, cause)
 				if notifier != nil {
 					if err := notifier.NotifyFailure(ctx, alert.FailureEvent{PartitionDate: partitionDate, Attempts: attempts}); err != nil {
 						fmt.Fprintln(os.Stderr, "logvault archive: alert webhook notification failed")
@@ -285,10 +290,8 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, errors.New("archive leader election requires --schedule")
 	}
 	if cfg.schedule {
-		if cfg.startDate, err = get("LOGVAULT_ARCHIVE_START_DATE"); err != nil {
-			return config{}, err
-		}
-		if !validPartition(cfg.startDate) {
+		cfg.startDate = strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_START_DATE"))
+		if cfg.startDate != "" && !validPartition(cfg.startDate) {
 			return config{}, errors.New("LOGVAULT_ARCHIVE_START_DATE must be a valid UTC YYYYMMDD date")
 		}
 		scheduleAt := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_SCHEDULE_UTC"))
@@ -327,9 +330,6 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	if cfg.stateBucket, err = get("LOGVAULT_STATE_BUCKET"); err != nil {
 		return config{}, err
 	}
-	if cfg.archiveBucket == cfg.stateBucket {
-		return config{}, errors.New("archive and state buckets must be different")
-	}
 	cfg.s3Region = strings.TrimSpace(getenv("LOGVAULT_S3_REGION"))
 	if cfg.s3Region == "" {
 		cfg.s3Region = strings.TrimSpace(getenv("AWS_REGION"))
@@ -345,6 +345,13 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, errors.New("S3 access key and secret key must be set together")
 	}
 	cfg.kmsKeyID = strings.TrimSpace(getenv("LOGVAULT_S3_KMS_KEY_ID"))
+	cfg.objectLockEnabled = false
+	if raw := strings.TrimSpace(getenv("LOGVAULT_S3_OBJECT_LOCK_ENABLED")); raw != "" {
+		cfg.objectLockEnabled, err = strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, errors.New("LOGVAULT_S3_OBJECT_LOCK_ENABLED must be true or false")
+		}
+	}
 	if raw := strings.TrimSpace(getenv("LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND")); raw != "" {
 		cfg.uploadRate, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || cfg.uploadRate <= 0 {
@@ -374,8 +381,8 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 	cfg.retentionDays, err = strconv.Atoi(retentionRaw)
-	if err != nil || cfg.retentionDays < 366 {
-		return config{}, errors.New("retention days must be an integer of at least 366")
+	if err != nil || cfg.retentionDays < 1 {
+		return config{}, errors.New("retention days must be a positive integer")
 	}
 	cfg.namespace = strings.TrimSpace(getenv("POD_NAMESPACE"))
 	if cfg.namespace == "" {

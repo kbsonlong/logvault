@@ -34,7 +34,7 @@ func TestMinIOUploadRateLimit(t *testing.T) {
 	store, err := New(ctx, Config{
 		Bucket: bucket, Region: minioRegion(), Endpoint: endpoint,
 		AccessKeyID: accessKey, SecretAccessKey: secretKey,
-		ForcePathStyle: true, UploadBytesPerSecond: limit,
+		ForcePathStyle: true, UploadBytesPerSecond: limit, ObjectLockEnabled: boolPointer(minioObjectLockEnabled()),
 	})
 	if err != nil {
 		t.Fatal(err)

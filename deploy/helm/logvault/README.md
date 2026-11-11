@@ -9,8 +9,9 @@ does not replicate those stores: a query to one Pod only sees that Pod's data.
 The three Archive containers share one leader Lease and one archive region, so
 only the healthy leader archives its local copy. If leadership changes, the
 new leader uses its own local VictoriaLogs API and PVC. At `02:00 UTC`, the
-leader schedules catch-up through
-`N-1`; data written later into that store is picked up by the next run. The
+leader archives the active `N-1` partition; if that date has no partition, it
+does nothing. Set `archive.startDate` only when an explicit historical catch-up
+is wanted. The
 VictoriaLogs timezone and archive partition timezone must match.
 
 `archive.topology` describes the VictoriaLogs data layout. `replicated` is the
@@ -52,17 +53,13 @@ kind load docker-image logvault:kind --name kubevisual
 
 ## Install and seed a sample partition
 
-The chart requires an explicit oldest partition date. It is a UTC date in
-`YYYYMMDD` format. The command below chooses yesterday in UTC. First install
-with the scheduler disabled so a sample event can be written before the initial
-catch-up run:
+First install with the scheduler disabled so a sample event can be written
+before the daily archive run:
 
 ```sh
-START_DATE="$(date -u -v-1d +%Y%m%d)" # macOS; on Linux use date -u -d 'yesterday' +%Y%m%d
 helm upgrade --install logvault deploy/helm/logvault \
   --namespace logvault --create-namespace \
-  --set archive.enabled=false \
-  --set-string archive.startDate="$START_DATE"
+  --set archive.enabled=false
 kubectl -n logvault rollout status statefulset/logvault-victoria-logs --timeout=5m
 kubectl -n logvault wait --for=condition=complete job -l app.kubernetes.io/component=minio-init --timeout=5m
 ```
@@ -83,8 +80,8 @@ curl -fsS -X POST 'http://127.0.0.1:9428/insert/jsonline' \
   --data-binary '{"_time":"2026-10-20T12:00:00Z","_msg":"logvault kind archive smoke test","source":"kind"}'
 ```
 
-Use a timestamp on the date selected by `START_DATE` rather than copying the
-example timestamp when running on another day. Vector should fan out collected
+Use a timestamp from yesterday UTC rather than copying the example timestamp
+when running on another day. Vector should fan out collected
 events to all three stores, while only the elected Archive sidecar creates the
 daily archive for the shared logical region.
 
@@ -94,17 +91,20 @@ Enable the archive sidecar and UTC 02:00 schedule:
 helm upgrade --install logvault deploy/helm/logvault \
   --namespace logvault \
   --set archive.enabled=true \
-  --set-string archive.startDate="$START_DATE" \
   --set-string archive.scheduleUTC=02:00 \
   --set-string archive.timezone=UTC \
   --set-string victoriaLogs.timezone=UTC
 ```
 
-On first enable, the scheduler catches up from `START_DATE` through yesterday,
-so it may archive immediately. Subsequent runs are scheduled at 02:00 UTC. The
+On first enable, the scheduler checks only yesterday's active partition and
+skips cleanly if it does not exist. Subsequent runs are scheduled at 02:00 UTC.
+Set `archive.startDate=YYYYMMDD` explicitly to backfill active partitions from
+that date through yesterday. The
 default local MinIO credentials are only for this disposable development
-deployment; replace them for any shared environment. Compliance Object Lock is
-enabled on the archive bucket with the configured `archive.retentionDays`.
+deployment; replace them for any shared environment. Object Lock is disabled by
+default. Set `archive.s3.objectLockEnabled=true` only when the target archive
+bucket has Object Lock enabled; then uploads and restore verify Compliance
+retention using `archive.retentionDays`.
 
 ## Verify
 
@@ -118,8 +118,8 @@ The MinIO console is at `http://127.0.0.1:9001`. Check that the archive bucket
 contains a `region=<region>/partition=<date>/attempt=<id>/` prefix in
 `replicated` mode, or a
 `region=<region>/cluster=<name>/storage=<id>/partition=<date>/attempt=<id>/`
-prefix in `cluster` mode. The state bucket contains one committed state per
-archive partition. The archive sidecar exposes Prometheus metrics through
+prefix in `cluster` mode. The `partition-state/` prefix contains one committed
+state per archive partition. The archive sidecar exposes Prometheus metrics through
 `logvault-archive-metrics:9464`; this chart does not create a ServiceMonitor.
 
 ## Configuration and external S3
@@ -131,23 +131,41 @@ Important values:
 | `archive.topology` | `replicated` for identical independent copies, or `cluster` to archive every distributed `vlstorage` member |
 | `archive.clusterName` | Stable logical cluster name used to group per-storage cluster archives; defaults to the Helm release name |
 | `victoriaLogs.replicas` | Number of single-node stores in the bundled example; each has its own PVC, while Archive replicas share one leader Lease in `replicated` mode |
-| `archive.startDate` | Required oldest UTC partition to include in catch-up |
+| `archive.startDate` | Optional UTC date that enables historical catch-up from that date; empty means only archive yesterday |
 | `archive.scheduleUTC` | Daily schedule in UTC; defaults to `02:00` |
 | `archive.timezone` / `victoriaLogs.timezone` | Must be identical; defaults to `UTC` |
-| `archive.s3.archiveBucket` | Immutable archive objects; Object Lock is enabled for bundled MinIO |
+| `archive.s3.archiveBucket` | Archive objects; Versioning is required, and Object Lock is controlled by `archive.s3.objectLockEnabled` |
+| `archive.s3.objectLockEnabled` | Send and verify S3 Object Lock retention; defaults to `false` |
 | `archive.multipartThresholdBytes` | Files smaller than this use one PutObject; default `5242880` (5 MiB) |
 | `archive.statePersistEveryObjects` | Batch size for completed object references in state CAS; default `100`; multipart checkpoints remain immediate |
-| `archive.s3.stateBucket` | Mutable scheduler/commit state; must differ from archive bucket |
+| `archive.s3.stateBucket` | Bucket for mutable scheduler/commit state; may match the archive bucket because state uses the `partition-state/` prefix |
 | `archive.s3.kmsKeyID` | Optional AWS SSE-KMS key ID; leave empty for MinIO |
-| `archive.s3.existingSecret` | Secret containing keys named by `accessKeyKey` and `secretKeyKey` |
+| `archive.s3.authMode` | `static` for Secret-backed credentials, or `oidc` for EKS IRSA/OIDC credentials from the ServiceAccount annotation |
+| `archive.serviceAccountName` | ServiceAccount name used by the archive Pod and the IRSA trust policy |
+| `archive.serviceAccountRoleArn` | IAM role ARN written as `eks.amazonaws.com/role-arn` when the chart creates the ServiceAccount |
+| `archive.createServiceAccount` | Create the ServiceAccount; set `false` to bind chart RBAC to an existing, already annotated account |
+| `archive.s3.existingSecret` | Secret containing keys named by `accessKeyKey` and `secretKeyKey` when `authMode=static` |
 | `minio.enabled` | Disable bundled MinIO to use an external S3-compatible store |
 
-For external AWS S3 or an S3-compatible service, set `minio.enabled=false`,
-`archive.s3.endpoint` as needed, and `archive.s3.existingSecret`. Provision the
-archive and state buckets before starting LogVault; enable versioning and Object
-Lock on the archive bucket when retention enforcement is required. AWS IAM roles
-or workload identity are preferred over static access keys. Set
-`archive.s3.kmsKeyID` only when using SSE-KMS.
+For external AWS S3 or an S3-compatible service, set `minio.enabled=false` and
+`archive.s3.endpoint` as needed. For static credentials, set
+`archive.s3.authMode=static` and `archive.s3.existingSecret`. For EKS
+IRSA/OIDC, set `archive.s3.authMode=oidc`, set
+`archive.serviceAccountName` and `archive.serviceAccountRoleArn`, and keep
+`archive.createServiceAccount=true` when Helm should create the annotated
+ServiceAccount. If the ServiceAccount is managed elsewhere, set
+`archive.createServiceAccount=false` and make sure that account already has the
+`eks.amazonaws.com/role-arn` annotation. The chart then omits static S3
+credential environment variables and the static-credential wait init
+container. Update the IAM role trust policy for the cluster's OIDC provider and
+ensure the role can access both the archive and state buckets. No
+`eks:CreatePodIdentityAssociation` or `iam:PassRole` permission is needed for
+this IRSA path. Provision the bucket before starting LogVault; archive and state
+can use one bucket. Enable
+versioning; enable Object Lock when retention enforcement is required, but do not
+set bucket-wide default retention because state objects under
+`partition-state/` are mutable. AWS IAM roles or workload identity are preferred
+over static access keys. Set `archive.s3.kmsKeyID` only when using SSE-KMS.
 
 ## Persistence and cleanup
 

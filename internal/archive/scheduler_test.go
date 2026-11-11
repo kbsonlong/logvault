@@ -32,9 +32,12 @@ func TestSchedulerAlertsImmediatelyForReconciliation(t *testing.T) {
 	scheduler := testScheduler(archiver, "20261018", time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC))
 	scheduler.RetryAttempts = 3
 	var failures int
-	scheduler.OnFailure = func(date string, attempts int) {
+	scheduler.OnFailure = func(date string, attempts int, err error) {
 		if date != "20261018" || attempts != 1 {
 			t.Fatalf("unexpected reconciliation alert: date=%s attempts=%d", date, attempts)
+		}
+		if !errors.Is(err, ErrNeedsReconciliation) {
+			t.Fatalf("reconciliation error = %v, want %v", err, ErrNeedsReconciliation)
 		}
 		failures++
 	}
@@ -76,9 +79,12 @@ func TestSchedulerContinuesAfterPartitionExhaustsRetries(t *testing.T) {
 	scheduler.RetryAttempts = 3
 	scheduler.Sleep = func(context.Context, time.Duration) error { return nil }
 	var failed []string
-	scheduler.OnFailure = func(date string, attempt int) {
+	scheduler.OnFailure = func(date string, attempt int, err error) {
 		if attempt != 3 {
 			t.Errorf("failure attempt = %d, want 3", attempt)
+		}
+		if err == nil || err.Error() != "temporary" {
+			t.Errorf("failure error = %v, want temporary", err)
 		}
 		failed = append(failed, date)
 	}

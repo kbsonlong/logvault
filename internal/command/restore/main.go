@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"logvault/internal/archive"
@@ -13,13 +14,14 @@ import (
 )
 
 type config struct {
-	region          string
-	archiveBucket   string
-	stateBucket     string
-	endpoint        string
-	accessKeyID     string
-	secretAccessKey string
-	sessionToken    string
+	region            string
+	archiveBucket     string
+	stateBucket       string
+	endpoint          string
+	accessKeyID       string
+	secretAccessKey   string
+	sessionToken      string
+	objectLockEnabled bool
 }
 
 // Run executes the verified archive restore command.
@@ -70,22 +72,27 @@ func loadConfig(lookupEnv func(string) (string, bool)) (config, error) {
 		return config{}, errors.New("environment lookup is required")
 	}
 	cfg := config{
-		region:          firstEnv(lookupEnv, "LOGVAULT_S3_REGION", "LOGVAULT_MINIO_REGION", "AWS_REGION"),
-		archiveBucket:   firstEnv(lookupEnv, "LOGVAULT_ARCHIVE_BUCKET", "LOGVAULT_MINIO_BUCKET"),
-		stateBucket:     firstEnv(lookupEnv, "LOGVAULT_STATE_BUCKET", "LOGVAULT_MINIO_STATE_BUCKET"),
-		endpoint:        firstEnv(lookupEnv, "LOGVAULT_S3_ENDPOINT", "LOGVAULT_MINIO_ENDPOINT"),
-		accessKeyID:     firstEnv(lookupEnv, "LOGVAULT_S3_ACCESS_KEY", "LOGVAULT_MINIO_ACCESS_KEY", "AWS_ACCESS_KEY_ID"),
-		secretAccessKey: firstEnv(lookupEnv, "LOGVAULT_S3_SECRET_KEY", "LOGVAULT_MINIO_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"),
-		sessionToken:    firstEnv(lookupEnv, "LOGVAULT_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
+		region:            firstEnv(lookupEnv, "LOGVAULT_S3_REGION", "LOGVAULT_MINIO_REGION", "AWS_REGION"),
+		archiveBucket:     firstEnv(lookupEnv, "LOGVAULT_ARCHIVE_BUCKET", "LOGVAULT_MINIO_BUCKET"),
+		stateBucket:       firstEnv(lookupEnv, "LOGVAULT_STATE_BUCKET", "LOGVAULT_MINIO_STATE_BUCKET"),
+		endpoint:          firstEnv(lookupEnv, "LOGVAULT_S3_ENDPOINT", "LOGVAULT_MINIO_ENDPOINT"),
+		accessKeyID:       firstEnv(lookupEnv, "LOGVAULT_S3_ACCESS_KEY", "LOGVAULT_MINIO_ACCESS_KEY", "AWS_ACCESS_KEY_ID"),
+		secretAccessKey:   firstEnv(lookupEnv, "LOGVAULT_S3_SECRET_KEY", "LOGVAULT_MINIO_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"),
+		sessionToken:      firstEnv(lookupEnv, "LOGVAULT_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
+		objectLockEnabled: false,
 	}
 	if cfg.region == "" || cfg.archiveBucket == "" || cfg.stateBucket == "" {
 		return config{}, errors.New("LOGVAULT_S3_REGION, LOGVAULT_ARCHIVE_BUCKET, and LOGVAULT_STATE_BUCKET are required")
 	}
-	if cfg.archiveBucket == cfg.stateBucket {
-		return config{}, errors.New("archive and mutable state buckets must be different")
-	}
 	if (cfg.accessKeyID == "") != (cfg.secretAccessKey == "") {
 		return config{}, errors.New("S3 access key and secret key must be configured together")
+	}
+	if raw := firstEnv(lookupEnv, "LOGVAULT_S3_OBJECT_LOCK_ENABLED"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, errors.New("LOGVAULT_S3_OBJECT_LOCK_ENABLED must be true or false")
+		}
+		cfg.objectLockEnabled = value
 	}
 	return cfg, nil
 }
@@ -104,5 +111,6 @@ func newStore(ctx context.Context, cfg config, bucket string) (*s3store.Store, e
 		Bucket: bucket, Region: cfg.region, Endpoint: cfg.endpoint,
 		AccessKeyID: cfg.accessKeyID, SecretAccessKey: cfg.secretAccessKey,
 		SessionToken: cfg.sessionToken, ForcePathStyle: cfg.endpoint != "",
+		ObjectLockEnabled: &cfg.objectLockEnabled,
 	})
 }

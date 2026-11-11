@@ -27,10 +27,18 @@ archive:
   enabled: true
   image: logvault:kind
   imagePullPolicy: IfNotPresent
+  # Must match the ServiceAccount bound to the archive IAM role by IRSA/OIDC.
+  # Empty uses the chart-generated <release>-archive name.
+  serviceAccountName: ""
+  # Set this for IRSA/OIDC when the chart creates the ServiceAccount.
+  # Leave empty when an externally managed ServiceAccount already has the annotation.
+  serviceAccountRoleArn: ""
+  createServiceAccount: true
   # replicated = identical single-node copies share one archive; cluster = archive every vlstorage member.
   topology: replicated
   clusterName: ""
-  # Set explicitly at install time to the oldest partition to archive (UTC).
+  # Optional. Set to explicitly backfill active partitions from this UTC date.
+  # When empty, the sidecar archives only the previous UTC day's active partition.
   startDate: ""
   scheduleUTC: "02:00"
   timezone: UTC
@@ -43,9 +51,11 @@ archive:
     enabled: true
     type: ClusterIP
   localReadBytesPerSecond: 0
-  # Files smaller than this use one PutObject; larger files use resumable multipart.
+  # Files smaller than this use a single PutObject. Multipart is reserved for
+  # larger snapshot files because each multipart file requires several S3 calls.
   multipartThresholdBytes: 5242880
-  # Batch completed object references in state CAS; multipart checkpoints stay immediate.
+  # Persist completed-file references in batches to reduce state CAS traffic.
+  # Multipart checkpoints remain persisted immediately for resumability.
   statePersistEveryObjects: 100
   s3UploadBytesPerSecond: 0
   snapshotRoot: /storage
@@ -59,10 +69,15 @@ archive:
       cpu: 500m
       memory: 256Mi
   s3:
+    # static uses Secret-backed keys (local MinIO); oidc uses the AWS SDK default credential chain.
+    authMode: static
     region: us-east-1
     endpoint: ""
     archiveBucket: logvault-archive-local
-    stateBucket: logvault-state-local
+    stateBucket: logvault-archive-local
+    # When false, archive uploads retain SHA-256 and object-version checks but
+    # do not require S3 Object Lock on the target bucket.
+    objectLockEnabled: false
     kmsKeyID: ""
     accessKey: logvault-local
     secretKey: logvault-local-secret

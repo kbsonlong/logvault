@@ -1,12 +1,18 @@
 {{- if .Values.archive.enabled }}
+{{- if .Values.archive.createServiceAccount }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ include "logvault.fullname" . }}-archive
+  name: {{ default (printf "%s-archive" (include "logvault.fullname" .)) .Values.archive.serviceAccountName }}
   labels:
     {{- include "logvault.labels" . | nindent 4 }}
+  {{- if .Values.archive.serviceAccountRoleArn }}
+  annotations:
+    eks.amazonaws.com/role-arn: {{ .Values.archive.serviceAccountRoleArn | quote }}
+  {{- end }}
 automountServiceAccountToken: true
 ---
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -26,7 +32,7 @@ metadata:
     {{- include "logvault.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "logvault.fullname" . }}-archive
+    name: {{ default (printf "%s-archive" (include "logvault.fullname" .)) .Values.archive.serviceAccountName }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

@@ -1,0 +1,38 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InspectAndUpdateArchiveRoleTrust",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:UpdateAssumeRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs"
+    },
+    {
+      "Sid": "DiscoverEKSCluster",
+      "Effect": "Allow",
+      "Action": "eks:ListClusters",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadEKSClusterIssuer",
+      "Effect": "Allow",
+      "Action": "eks:DescribeCluster",
+      "Resource": "arn:aws:eks:ap-east-1:*:cluster/*"
+    },
+    {
+      "Sid": "FindOIDCProviders",
+      "Effect": "Allow",
+      "Action": "iam:ListOpenIDConnectProviders",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadArchiveOIDCProvider",
+      "Effect": "Allow",
+      "Action": "iam:GetOpenIDConnectProvider",
+      "Resource": "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/oidc.eks.ap-east-1.amazonaws.com/id/*"
+    }
+  ]
+}

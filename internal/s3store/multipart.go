@@ -26,7 +26,8 @@ const (
 	maxMultipartPartSize     int64 = 5 << 30
 )
 
-// MultipartOptions defines an immutable, Object Lock protected archive upload.
+// MultipartOptions defines an immutable archive upload. When the Store has
+// Object Lock enabled, the upload also requests retention protection.
 // PartSize defaults to DefaultMultipartPartSize.
 type MultipartOptions struct {
 	Key         string
@@ -86,13 +87,15 @@ func (s *Store) BeginMultipart(ctx context.Context, opts MultipartOptions) (Mult
 	}
 	retainUntil := opts.RetainUntil.UTC().Truncate(time.Second)
 	input := &s3.CreateMultipartUploadInput{
-		Bucket:                    aws.String(s.bucket),
-		Key:                       aws.String(opts.Key),
-		ChecksumAlgorithm:         types.ChecksumAlgorithmSha256,
-		ChecksumType:              types.ChecksumTypeComposite,
-		Metadata:                  map[string]string{"logvault-sha256": strings.ToLower(opts.SHA256Hex)},
-		ObjectLockMode:            types.ObjectLockModeCompliance,
-		ObjectLockRetainUntilDate: aws.Time(retainUntil),
+		Bucket:            aws.String(s.bucket),
+		Key:               aws.String(opts.Key),
+		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		ChecksumType:      types.ChecksumTypeComposite,
+		Metadata:          map[string]string{"logvault-sha256": strings.ToLower(opts.SHA256Hex)},
+	}
+	if s.objectLockEnabled {
+		input.ObjectLockMode = types.ObjectLockModeCompliance
+		input.ObjectLockRetainUntilDate = aws.Time(retainUntil)
 	}
 	if s.kmsKey != "" {
 		input.ServerSideEncryption = types.ServerSideEncryptionAwsKms
@@ -218,7 +221,8 @@ func (s *Store) UploadPart(ctx context.Context, checkpoint MultipartCheckpoint, 
 
 // CompleteMultipart reconciles with S3, requires every expected part, and
 // atomically creates the immutable key with If-None-Match. It then verifies the
-// exact returned version's size, full source digest metadata and Object Lock.
+// exact returned version's size and full source digest metadata. Object Lock
+// retention is also verified when enabled on the Store.
 func (s *Store) CompleteMultipart(ctx context.Context, checkpoint MultipartCheckpoint) (ObjectRef, error) {
 	canonical, err := s.ListParts(ctx, checkpoint)
 	if err != nil {
@@ -252,23 +256,30 @@ func (s *Store) CompleteMultipart(ctx context.Context, checkpoint MultipartCheck
 		return ObjectRef{}, fmt.Errorf("complete multipart s3 object %q: %w", checkpoint.Key, err)
 	}
 	versionID := aws.ToString(out.VersionId)
-	if versionID == "" {
-		return ObjectRef{}, errors.New("S3 completed multipart upload without a version ID")
+	if versionID == "" && s.objectLockEnabled {
+		return ObjectRef{}, errors.New("S3 completed multipart upload without a version ID while Object Lock is enabled")
 	}
-	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(checkpoint.Bucket), Key: aws.String(checkpoint.Key), VersionId: aws.String(versionID), ChecksumMode: types.ChecksumModeEnabled,
-	})
+	headInput := &s3.HeadObjectInput{
+		Bucket: aws.String(checkpoint.Bucket), Key: aws.String(checkpoint.Key), ChecksumMode: types.ChecksumModeEnabled,
+	}
+	if versionID != "" {
+		headInput.VersionId = aws.String(versionID)
+	}
+	head, err := s.client.HeadObject(ctx, headInput)
 	if err != nil {
 		return ObjectRef{}, fmt.Errorf("verify completed multipart object %q: %w", checkpoint.Key, err)
 	}
+	if versionID != "" && aws.ToString(head.VersionId) != versionID {
+		return ObjectRef{}, fmt.Errorf("completed multipart object version mismatch: version=%q want=%q", aws.ToString(head.VersionId), versionID)
+	}
 	ref := objectRefFromHead(checkpoint.Bucket, checkpoint.Key, head)
-	if ref.VersionID != versionID || ref.ContentLength != checkpoint.Size {
+	if (versionID != "" && ref.VersionID != versionID) || ref.ContentLength != checkpoint.Size {
 		return ObjectRef{}, fmt.Errorf("completed multipart object version/size mismatch: version=%q size=%d", ref.VersionID, ref.ContentLength)
 	}
 	if !strings.EqualFold(ref.SourceSHA256Hex, checkpoint.SHA256Hex) {
 		return ObjectRef{}, errors.New("completed multipart object source SHA-256 metadata mismatch")
 	}
-	if ref.RetentionMode != string(types.ObjectLockModeCompliance) || ref.RetainUntil.Before(checkpoint.RetainUntil) {
+	if s.objectLockEnabled && (ref.RetentionMode != string(types.ObjectLockModeCompliance) || ref.RetainUntil.Before(checkpoint.RetainUntil)) {
 		return ObjectRef{}, errors.New("completed multipart object does not have the requested COMPLIANCE retention")
 	}
 	ref.ChecksumSHA256 = aws.ToString(out.ChecksumSHA256)

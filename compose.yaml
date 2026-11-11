@@ -23,10 +23,11 @@ services:
       MINIO_ROOT_USER: localminioadmin
       MINIO_ROOT_PASSWORD: localminioadminSecret
       LOGVAULT_BUCKET: logvault-archive-local
-      LOGVAULT_STATE_BUCKET: logvault-state-local
+      LOGVAULT_STATE_BUCKET: logvault-archive-local
       LOGVAULT_ACCESS_KEY: logvault-local
       LOGVAULT_SECRET_KEY: logvault-local-secret
       LOGVAULT_RETENTION_DAYS: "366"
+      LOGVAULT_S3_OBJECT_LOCK_ENABLED: "false"
     volumes:
       - ./scripts/minio-init.sh:/scripts/minio-init.sh:ro
 

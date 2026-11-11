@@ -1,0 +1,7 @@
+{
+  "clusterName": "pci-eks-hk-36",
+  "region": "ap-east-1",
+  "namespace": "kubesphere-logging-system",
+  "serviceAccount": "victorialogs-archiver",
+  "roleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/sl-gz-victorialogs"
+}

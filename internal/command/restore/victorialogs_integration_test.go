@@ -42,14 +42,11 @@ func TestVictoriaLogsMinIORestoreDrill(t *testing.T) {
 	}
 	stateBucket := firstEnv(os.LookupEnv, "LOGVAULT_MINIO_STATE_BUCKET")
 	if stateBucket == "" {
-		stateBucket = "logvault-state-local"
+		stateBucket = archiveBucket
 	}
 	region := firstEnv(os.LookupEnv, "LOGVAULT_MINIO_REGION")
 	if region == "" {
 		region = "us-east-1"
-	}
-	if archiveBucket == stateBucket {
-		t.Fatal("LOGVAULT_MINIO_BUCKET and LOGVAULT_MINIO_STATE_BUCKET must be different")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
