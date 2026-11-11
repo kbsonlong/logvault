@@ -57,22 +57,30 @@ type State struct {
 	PendingCommit        *CommitRef                     `json:"pending_commit,omitempty"`
 	Uploads              map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
 	SnapshotPaths        []string                       `json:"snapshot_paths,omitempty"`
-	AttemptObjects       []ObjectRef                    `json:"attempt_objects,omitempty"`
-	SupersededAttempts   []SupersededAttempt            `json:"superseded_attempts,omitempty"`
-	CleanupStatus        CleanupStatus                  `json:"cleanup_status,omitempty"`
-	UpdatedAt            time.Time                      `json:"updated_at"`
+	// AttemptObjects is an in-process audit trail only. The durable object list
+	// is the immutable manifest; duplicating every ObjectRef in the mutable
+	// partition state can exceed S3's practical state-record size limit for
+	// snapshots containing thousands of files.
+	AttemptObjects     []ObjectRef         `json:"-"`
+	SupersededAttempts []SupersededAttempt `json:"superseded_attempts,omitempty"`
+	CleanupStatus      CleanupStatus       `json:"cleanup_status,omitempty"`
+	UpdatedAt          time.Time           `json:"updated_at"`
 }
 
-// SupersededAttempt retains the durable provenance of an abandoned source
-// attempt. Completed immutable objects remain referenced; unfinished MPUs are
-// aborted before a replacement source is allowed to create a snapshot.
+// SupersededAttempt retains the durable cleanup information for an abandoned
+// source attempt. Unfinished MPUs are aborted before a replacement source is
+// allowed to create a snapshot. Completed immutable objects are already
+// immutable and remain discoverable under their attempt prefix.
 type SupersededAttempt struct {
-	AttemptID                string                         `json:"attempt_id,omitempty"`
-	SourceInstance           string                         `json:"source_instance,omitempty"`
-	SnapshotPaths            []string                       `json:"snapshot_paths,omitempty"`
-	Uploads                  map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
-	Objects                  []ObjectRef                    `json:"objects,omitempty"`
-	MultipartCleanupComplete bool                           `json:"multipart_cleanup_complete,omitempty"`
+	AttemptID      string                         `json:"attempt_id,omitempty"`
+	SourceInstance string                         `json:"source_instance,omitempty"`
+	SnapshotPaths  []string                       `json:"snapshot_paths,omitempty"`
+	Uploads        map[string]MultipartCheckpoint `json:"multipart_uploads,omitempty"`
+	// Objects is retained for in-process provenance, but is intentionally not
+	// serialized into the mutable state record. The attempt manifest remains
+	// the durable source of truth for completed objects.
+	Objects                  []ObjectRef `json:"-"`
+	MultipartCleanupComplete bool        `json:"multipart_cleanup_complete,omitempty"`
 }
 
 type CommitRef struct {

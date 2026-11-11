@@ -171,6 +171,12 @@ type S3StateStore struct {
 	Store *s3store.Store
 }
 
+// maxStateRecordBytes leaves room to read and compact state records written by
+// older versions that persisted one ObjectRef per uploaded file. New writes
+// omit that redundant list, so normal records remain small; the larger bounded
+// read limit provides a one-time migration path for existing partitions.
+const maxStateRecordBytes = 16 << 20
+
 func (s S3StateStore) Load(ctx context.Context, partitionID string) (State, string, error) {
 	key := stateKey(partitionID)
 	body, ref, err := s.Store.Get(ctx, key, "")
@@ -181,12 +187,12 @@ func (s S3StateStore) Load(ctx context.Context, partitionID string) (State, stri
 		return State{}, "", err
 	}
 	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, 1<<20+1))
+	data, err := io.ReadAll(io.LimitReader(body, maxStateRecordBytes+1))
 	if err != nil {
 		return State{}, "", fmt.Errorf("read state record: %w", err)
 	}
-	if len(data) > 1<<20 {
-		return State{}, "", errors.New("state record exceeds 1 MiB")
+	if len(data) > maxStateRecordBytes {
+		return State{}, "", fmt.Errorf("state record exceeds %d MiB", maxStateRecordBytes>>20)
 	}
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
