@@ -226,6 +226,9 @@ func TestArchiveResumesMultipartPackUploadAfterFailure(t *testing.T) {
 	if objects.partUploads[checkpoint.UploadID][1] != partOneUploads {
 		t.Fatal("resuming packed archive re-uploaded the completed first part")
 	}
+	if objects.getCalls != 0 {
+		t.Fatalf("verified packed multipart upload performed %d object readback GETs, want none", objects.getCalls)
+	}
 	destination := filepath.Join(t.TempDir(), "restored")
 	if _, err := DownloadCommittedArchive(context.Background(), states, objects, secondState.PartitionID, destination); err != nil {
 		t.Fatal(err)
@@ -497,6 +500,9 @@ func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	if objects.partUploads[prior.UploadID][1] != partOneUploads {
 		t.Fatal("resume re-uploaded an already completed multipart part")
 	}
+	if objects.getCalls != 0 {
+		t.Fatalf("verified multipart upload performed %d object readback GETs, want none", objects.getCalls)
+	}
 	if len(objects.completed) != 1 || objects.completed[0] != prior.Key {
 		t.Fatalf("completed keys = %v, want original resumable key %q", objects.completed, prior.Key)
 	}
@@ -541,6 +547,9 @@ func TestArchiveRetainsMultipartCheckpointWhenCompletionStateCASFails(t *testing
 	}
 	if source.created != 1 || len(objects.completed) != 1 {
 		t.Fatalf("retry recreated snapshot or retransmitted object: snapshots=%d completed=%v", source.created, objects.completed)
+	}
+	if objects.getCalls == 0 {
+		t.Fatal("completed MPU recovery did not read back and verify the exact stored object")
 	}
 }
 
@@ -944,7 +953,8 @@ func (s *testMultipartStore) ListMultipartParts(_ context.Context, checkpoint Mu
 	}
 	checkpoint.Parts = nil
 	for number, data := range parts {
-		checkpoint.Parts = append(checkpoint.Parts, MultipartPart{Number: number, ETag: fmt.Sprintf("etag-%d", number), ChecksumSHA256: "test-checksum", Size: int64(len(data))})
+		checksum := sha256.Sum256(data)
+		checkpoint.Parts = append(checkpoint.Parts, MultipartPart{Number: number, ETag: fmt.Sprintf("etag-%d", number), ChecksumSHA256: base64.StdEncoding.EncodeToString(checksum[:]), Size: int64(len(data))})
 	}
 	sort.Slice(checkpoint.Parts, func(i, j int) bool { return checkpoint.Parts[i].Number < checkpoint.Parts[j].Number })
 	return checkpoint, nil
@@ -964,7 +974,8 @@ func (s *testMultipartStore) UploadMultipartPart(_ context.Context, checkpoint M
 	}
 	s.parts[checkpoint.UploadID][number] = data
 	s.partUploads[checkpoint.UploadID][number]++
-	return MultipartPart{Number: number, ETag: fmt.Sprintf("etag-%d", number), ChecksumSHA256: "test-checksum", Size: size}, nil
+	checksum := sha256.Sum256(data)
+	return MultipartPart{Number: number, ETag: fmt.Sprintf("etag-%d", number), ChecksumSHA256: base64.StdEncoding.EncodeToString(checksum[:]), Size: size}, nil
 }
 
 func (s *testMultipartStore) CompleteMultipart(_ context.Context, checkpoint MultipartCheckpoint) (ObjectRef, error) {

@@ -597,7 +597,43 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 		return ObjectRef{}, err
 	}
 	hash := sha256.New()
-	hashed, copyErr := io.Copy(hash, localReadLimited(ctx, input))
+	resumable, supportsMultipart := s.Objects.(ResumableObjectStore)
+	useMultipart := supportsMultipart && file.size >= s.multipartThreshold()
+	multipartPartSize := s.uploadPartSize()
+	if checkpoint, ok := state.Uploads[fileKey]; ok && checkpoint.PartSize > 0 {
+		// Resume with the original part boundaries even if the configured size
+		// changed after the checkpoint was created.
+		multipartPartSize = checkpoint.PartSize
+	}
+	var partChecksums []string
+	var hashed int64
+	var copyErr error
+	if useMultipart {
+		if multipartPartSize <= 0 {
+			copyErr = errors.New("multipart part size must be positive")
+		} else {
+			remaining := file.size
+			for remaining > 0 {
+				currentPartSize := min64(multipartPartSize, remaining)
+				partHash := sha256.New()
+				n, err := io.CopyN(io.MultiWriter(hash, partHash), localReadLimited(ctx, input), currentPartSize)
+				hashed += n
+				if err != nil {
+					copyErr = err
+					break
+				}
+				partChecksums = append(partChecksums, base64.StdEncoding.EncodeToString(partHash.Sum(nil)))
+				remaining -= n
+			}
+			if copyErr == nil {
+				var extra int64
+				extra, copyErr = io.Copy(hash, localReadLimited(ctx, input))
+				hashed += extra
+			}
+		}
+	} else {
+		hashed, copyErr = io.Copy(hash, localReadLimited(ctx, input))
+	}
 	if copyErr != nil {
 		_ = input.Close()
 		return ObjectRef{}, fmt.Errorf("hash snapshot file %s: %w", file.key, copyErr)
@@ -610,8 +646,8 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	key := stateObjectPrefix(*state) + "data/" + fileKey
-	if resumable, ok := s.Objects.(ResumableObjectStore); ok && file.size >= s.multipartThreshold() {
-		return s.uploadMultipart(ctx, resumable, key, fileKey, file, file.size, digest, retainUntil, state, etag)
+	if useMultipart {
+		return s.uploadMultipart(ctx, resumable, key, fileKey, file, file.size, digest, multipartPartSize, partChecksums, retainUntil, state, etag)
 	}
 	input, err = s.openSnapshotFile(ctx, file)
 	if err != nil {
@@ -652,7 +688,7 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 	return ref, nil
 }
 
-func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStore, key, checkpointKey string, file localFile, size int64, digest string, retainUntil time.Time, state *State, etag *string) (ObjectRef, error) {
+func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStore, key, checkpointKey string, file localFile, size int64, digest string, partSize int64, partChecksums []string, retainUntil time.Time, state *State, etag *string) (ObjectRef, error) {
 	checkpoint, exists := state.Uploads[checkpointKey]
 	if exists && (checkpoint.Size != size || checkpoint.SHA256 != digest || !checkpoint.RetainUntil.Equal(retainUntil)) {
 		// The snapshot changed since the interrupted upload. Keep the incomplete
@@ -665,7 +701,7 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 	}
 	if !exists {
 		checkpoint = MultipartCheckpoint{
-			Key: key, Size: size, PartSize: s.uploadPartSize(),
+			Key: key, Size: size, PartSize: partSize,
 			SHA256: digest, RetainUntil: retainUntil,
 		}
 		var err error
@@ -724,6 +760,9 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 	if partCount <= 0 || partCount > 10000 {
 		return ObjectRef{}, fmt.Errorf("multipart upload has invalid part count %d", partCount)
 	}
+	if int64(len(partChecksums)) != partCount {
+		return ObjectRef{}, fmt.Errorf("multipart source has %d part checksums, want %d", len(partChecksums), partCount)
+	}
 	completed := make(map[int32]MultipartPart, len(checkpoint.Parts))
 	for _, part := range checkpoint.Parts {
 		completed[part.Number] = part
@@ -731,7 +770,8 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 	for number := int32(1); number <= int32(partCount); number++ {
 		offset := int64(number-1) * checkpoint.PartSize
 		partSize := min64(checkpoint.PartSize, size-offset)
-		if part, ok := completed[number]; ok && part.Size == partSize && part.ETag != "" {
+		wantChecksum := partChecksums[number-1]
+		if part, ok := completed[number]; ok && part.Size == partSize && part.ETag != "" && part.ChecksumSHA256 == wantChecksum {
 			continue
 		}
 		input, err := s.openSnapshotFile(ctx, file)
@@ -748,12 +788,21 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 		if uploadErr != nil || closeErr != nil {
 			return ObjectRef{}, fmt.Errorf("upload multipart part %d for %s: %w", number, file.key, errors.Join(uploadErr, closeErr))
 		}
+		if part.ChecksumSHA256 != wantChecksum {
+			return ObjectRef{}, fmt.Errorf("multipart part %d SHA-256 does not match source file %s", number, file.key)
+		}
 		completed[number] = part
 		checkpoint.Parts = checkpoint.Parts[:0]
 		for _, uploaded := range completed {
 			checkpoint.Parts = append(checkpoint.Parts, uploaded)
 		}
 		sort.Slice(checkpoint.Parts, func(i, j int) bool { return checkpoint.Parts[i].Number < checkpoint.Parts[j].Number })
+	}
+	for number := int32(1); number <= int32(partCount); number++ {
+		part, ok := completed[number]
+		if !ok || part.ChecksumSHA256 != partChecksums[number-1] {
+			return ObjectRef{}, fmt.Errorf("multipart part %d is missing or its SHA-256 does not match source file %s", number, file.key)
+		}
 	}
 
 	ref, err := store.CompleteMultipart(ctx, checkpoint)
@@ -770,18 +819,8 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 		}
 		return ObjectRef{}, fmt.Errorf("complete multipart upload %s: %w", checkpoint.Key, err)
 	}
-	body, actual, err := s.Objects.Get(ctx, ref.Key, ref.VersionID)
-	if err != nil {
-		return ObjectRef{}, fmt.Errorf("read completed object version %s: %w", ref.Key, err)
-	}
-	remoteHash := sha256.New()
-	_, copyErr := io.Copy(remoteHash, localReadLimited(ctx, body))
-	closeErr := body.Close()
-	if copyErr != nil || closeErr != nil {
-		return ObjectRef{}, errors.Join(copyErr, closeErr)
-	}
-	if actual.Size != size || hex.EncodeToString(remoteHash.Sum(nil)) != digest {
-		return ObjectRef{}, fmt.Errorf("completed multipart object verification failed: %s", ref.Key)
+	if ref.Key != key || ref.Size != size || ref.SHA256 != digest {
+		return ObjectRef{}, fmt.Errorf("completed multipart object key, size, or source SHA-256 does not match: %s", ref.Key)
 	}
 	delete(state.Uploads, checkpointKey)
 	if _, err := s.persistState(ctx, state, etag); err != nil {

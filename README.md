@@ -370,7 +370,7 @@ s3://pci-vlogs-archive-sg/
 12. 删除 VictoriaLogs 临时快照；失败时保留清理待办，不改变已提交状态。
 13. 释放 Lease，保存操作记录和执行结果。
 
-达到 multipart 阈值的快照文件采用可恢复 multipart：分区状态持久化每个文件的对象 Key、Upload ID、校验和、分片大小和已确认分片；任务接管后先向 S3 列出实际分片，再只传缺失分片，并在每片成功后通过状态存储 CAS 保存进度。小文件走单次 PutObject，但同样执行上传后大小和 SHA-256 校验。已完成对象引用按批次保存，任务结束时强制刷新最后一批；若 S3 已完成对象而进程尚未更新状态，接管者读取对象并复核大小和 SHA-256 后清除过期 checkpoint。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的上传速率，该实例的 multipart 上传共享限速器；它不是跨 Archive 副本的全局带宽配额。归档和状态 Bucket 必须分离，避免状态 CAS 产生大量长期锁定的旧版本。
+达到 multipart 阈值的快照文件采用可恢复 multipart：分区状态持久化每个文件的对象 Key、Upload ID、校验和、分片大小和已确认分片；任务接管后先向 S3 列出实际分片，再只传校验和不匹配或缺失的分片。归档器在首次读取源文件时计算整文件和各分片 SHA-256，并逐片核对 S3 返回或列出的 SHA-256；完成后用 HEAD 核对对象版本、大小和整文件 SHA-256 元数据，因此正常上传不再下载整对象复核。小文件走单次 PutObject；S3 返回匹配的 SHA-256 和 VersionID 时跳过读回 GET，否则仍读回验证。若 S3 已完成 multipart 对象而进程尚未更新状态，接管者仍读取该对象并复核大小和 SHA-256 后清除过期 checkpoint。已完成对象引用按批次保存，任务结束时强制刷新最后一批。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的上传速率，该实例的 multipart 上传共享限速器；它不是跨 Archive 副本的全局带宽配额。归档和状态 Bucket 必须分离，避免状态 CAS 产生大量长期锁定的旧版本。
 
 第 8 步提交决定之前的任一步骤失败时：
 
