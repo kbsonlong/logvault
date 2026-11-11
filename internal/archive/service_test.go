@@ -178,6 +178,69 @@ func TestArchivePacksSmallFilesAndRestoresByManifestRanges(t *testing.T) {
 	}
 }
 
+func TestArchiveResumesMultipartPackUploadAfterFailure(t *testing.T) {
+	first := bytes.Repeat([]byte("a"), 3<<20-1)
+	second := bytes.Repeat([]byte("b"), 3<<20-1)
+	source := &testRemoteSnapshotSource{files: map[string][]byte{"a.dat": first, "b.dat": second}}
+	states := newTestStateStore()
+	objects := newTestMultipartStore()
+	objects.failPartNumber = 2
+	service := testService("", source, states, objects)
+	service.Config.SnapshotRoot = ""
+	service.Config.PackSmallFilesBelow = 3 << 20
+	service.Config.PackTargetSize = 7 << 20
+	service.Config.MultipartThreshold = minS3UploadPartSize
+	service.Config.UploadPartSize = minS3UploadPartSize
+
+	firstState, err := service.Archive(context.Background(), "20261019")
+	if err == nil || firstState.Status != StatusFailed {
+		t.Fatalf("first archive = state %q, error %v; want interrupted pack upload", firstState.Status, err)
+	}
+	if len(firstState.Uploads) != 1 || source.deleted {
+		t.Fatalf("failed pack did not retain its upload checkpoint and snapshot: uploads=%d deleted=%t", len(firstState.Uploads), source.deleted)
+	}
+	var checkpoint MultipartCheckpoint
+	for _, checkpoint = range firstState.Uploads {
+		break
+	}
+	if !strings.Contains(checkpoint.Key, "/packs/pack-000000.tar") || objects.partUploads[checkpoint.UploadID][1] != 1 {
+		t.Fatalf("unexpected interrupted pack upload: checkpoint=%+v partUploads=%v", checkpoint, objects.partUploads)
+	}
+	partOneUploads := objects.partUploads[checkpoint.UploadID][1]
+	// Simulate process death after the checkpoint is durable but before the
+	// archive status is updated by the next lease holder.
+	persisted := states.states[firstState.PartitionID]
+	persisted.Status = StatusUploading
+	states.states[firstState.PartitionID] = cloneTestState(persisted)
+
+	secondState, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondState.Status != StatusCommitted || len(secondState.Uploads) != 0 || !source.deleted {
+		t.Fatalf("resumed pack archive did not commit cleanly: state=%+v deleted=%t", secondState, source.deleted)
+	}
+	if secondState.Committed == nil || secondState.Committed.AttemptID != firstState.ActiveAttemptID {
+		t.Fatalf("resumed pack changed logical attempt: first=%q committed=%+v", firstState.ActiveAttemptID, secondState.Committed)
+	}
+	if objects.partUploads[checkpoint.UploadID][1] != partOneUploads {
+		t.Fatal("resuming packed archive re-uploaded the completed first part")
+	}
+	destination := filepath.Join(t.TempDir(), "restored")
+	if _, err := DownloadCommittedArchive(context.Background(), states, objects, secondState.PartitionID, destination); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string][]byte{"a.dat": first, "b.dat": second} {
+		got, err := os.ReadFile(filepath.Join(destination, "snapshot-0000", path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("restored %s has %d bytes, want exact %d-byte payload", path, len(got), len(want))
+		}
+	}
+}
+
 func TestLargeManifestUsesVerifiedFileIndexes(t *testing.T) {
 	objects := newTestObjectStore()
 	service := &Service{Objects: objects}

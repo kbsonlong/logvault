@@ -68,6 +68,38 @@ func TestDownloadCommittedArchiveRejectsCorruptDataWithoutPublishing(t *testing.
 	}
 }
 
+func TestDownloadPackedArchiveRejectsCorruptPackWithoutPublishing(t *testing.T) {
+	root := t.TempDir()
+	source := &testSnapshotSource{root: root}
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	service := testService(root, source, states, objects)
+	service.Config.PackSmallFilesBelow = 1 << 20
+	committed, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes := objects.values[committed.Committed.Manifest.Key].content
+	var manifest Manifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Packs) != 1 {
+		t.Fatalf("manifest has %d packs, want one", len(manifest.Packs))
+	}
+	pack := objects.values[manifest.Packs[0].Key]
+	pack.content[0] ^= 0xff
+	objects.values[manifest.Packs[0].Key] = pack
+
+	destination := filepath.Join(t.TempDir(), "restored")
+	if _, err := DownloadCommittedArchive(context.Background(), states, objects, committed.PartitionID, destination); err == nil {
+		t.Fatal("download accepted a pack with a mismatched SHA-256")
+	}
+	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed packed restore published a destination: stat error=%v", err)
+	}
+}
+
 func TestRestoreRelativePathRejectsTraversalAndForeignAttempts(t *testing.T) {
 	prefix := "prefix/attempt-one/data/"
 	tests := []struct {
