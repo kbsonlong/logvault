@@ -126,11 +126,30 @@ type MultipartPart struct {
 }
 
 type FileEntry struct {
-	Key         string    `json:"key"`
+	// Key, VersionID, and RetainUntil identify a standalone object in schema v1
+	// and for raw entries in schema v2. Path is the restored relative path.
+	// PackID and the byte range identify packed file contents in schema v2.
+	Key         string    `json:"key,omitempty"`
+	Path        string    `json:"path,omitempty"`
+	Storage     string    `json:"storage,omitempty"`
+	PackID      string    `json:"pack_id,omitempty"`
+	Offset      int64     `json:"offset,omitempty"`
+	Length      int64     `json:"length,omitempty"`
 	Size        int64     `json:"size"`
 	SHA256      string    `json:"sha256"`
-	VersionID   string    `json:"version_id"`
-	RetainUntil time.Time `json:"retain_until"`
+	VersionID   string    `json:"version_id,omitempty"`
+	RetainUntil time.Time `json:"retain_until,omitempty"`
+}
+
+// PackEntry identifies one immutable object containing multiple small files.
+// File offsets in the manifest are relative to the beginning of this object.
+type PackEntry struct {
+	ID          string    `json:"id"`
+	Key         string    `json:"key"`
+	VersionID   string    `json:"version_id,omitempty"`
+	Size        int64     `json:"size"`
+	SHA256      string    `json:"sha256"`
+	RetainUntil time.Time `json:"retain_until,omitempty"`
 }
 
 type Manifest struct {
@@ -148,6 +167,7 @@ type Manifest struct {
 	RetainUntil       time.Time   `json:"retain_until"`
 	FileCount         int         `json:"file_count"`
 	Files             []FileEntry `json:"files"`
+	Packs             []PackEntry `json:"packs,omitempty"`
 	Verified          bool        `json:"verified"`
 	CreatedAt         time.Time   `json:"created_at"`
 }
