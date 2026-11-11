@@ -377,6 +377,9 @@ func (s *Service) uploadPacks(ctx context.Context, files []localFile, partitionD
 			manifest.Files = append(manifest.Files, FileEntry{Path: entry.path, Storage: "pack", PackID: id, Offset: entry.offset, Length: entry.length, Size: entry.size, SHA256: entry.sha256})
 		}
 		state.AttemptObjects = appendObjectRef(state.AttemptObjects, ref)
+		if err := os.Remove(filename); err != nil {
+			return fmt.Errorf("remove uploaded pack %s: %w", id, err)
+		}
 		packIndex++
 		group = nil
 		groupBytes = 0

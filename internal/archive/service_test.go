@@ -178,6 +178,39 @@ func TestArchivePacksSmallFilesAndRestoresByManifestRanges(t *testing.T) {
 	}
 }
 
+func TestUploadPacksRemovesEachTemporaryPackBeforeNext(t *testing.T) {
+	root := t.TempDir()
+	var files []localFile
+	for _, name := range []string{"a", "b"} {
+		filename := filepath.Join(root, name)
+		if err := os.WriteFile(filename, []byte("ab"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, localFile{path: filename, key: name, archivePath: name, size: 2})
+	}
+	objects := newTestObjectStore()
+	var packUploads int
+	objects.onPut = func(key string) {
+		if strings.Contains(key, "/packs/") {
+			packUploads++
+			packs, err := filepath.Glob(filepath.Join(root, ".logvault-pack-*", "*.tar"))
+			if err != nil || len(packs) != 1 {
+				t.Errorf("temporary packs during upload = %v, error %v; want one", packs, err)
+			}
+		}
+	}
+	service := &Service{Config: Config{SnapshotRoot: root, PackTargetSize: 2}, Objects: objects}
+	state := State{ObjectPrefix: "archive/"}
+	manifest := Manifest{}
+	etag := ""
+	if err := service.uploadPacks(context.Background(), files, "20261019", "attempt", time.Now().Add(time.Hour), &state, &etag, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if packUploads != 2 || len(manifest.Packs) != 2 {
+		t.Fatalf("pack uploads=%d manifest packs=%d, want two", packUploads, len(manifest.Packs))
+	}
+}
+
 func TestArchiveResumesMultipartPackUploadAfterFailure(t *testing.T) {
 	first := bytes.Repeat([]byte("a"), 3<<20-1)
 	second := bytes.Repeat([]byte("b"), 3<<20-1)
@@ -865,6 +898,7 @@ type testObjectStore struct {
 	putCalls       int
 	getCalls       int
 	returnChecksum bool
+	onPut          func(string)
 }
 
 func newTestObjectStore() *testObjectStore {
@@ -873,6 +907,9 @@ func newTestObjectStore() *testObjectStore {
 
 func (s *testObjectStore) PutImmutable(_ context.Context, key string, body io.Reader, size int64, digest string, retainUntil time.Time) (ObjectRef, error) {
 	s.putCalls++
+	if s.onPut != nil {
+		s.onPut(key)
+	}
 	if _, ok := s.values[key]; ok {
 		return ObjectRef{}, ErrObjectAlreadyExists
 	}
