@@ -177,6 +177,39 @@ func TestArchivePacksSmallFilesAndRestoresByManifestRanges(t *testing.T) {
 	}
 }
 
+func TestLargeManifestUsesVerifiedFileIndexes(t *testing.T) {
+	objects := newTestObjectStore()
+	service := &Service{Objects: objects}
+	state := State{PartitionDate: "20261019", ActiveAttemptID: "attempt-indexes", ObjectPrefix: "region=us-east-1/partition=20261019/attempt=attempt-indexes/"}
+	manifest := Manifest{SchemaVersion: 2, FileCount: 100_000, Files: make([]FileEntry, 100_000)}
+	for i := range manifest.Files {
+		manifest.Files[i] = FileEntry{Path: fmt.Sprintf("snapshot-0000/segment-%06d-%0100d", i, i), Storage: "raw", Key: fmt.Sprintf("%sdata/%06d", state.ObjectPrefix, i), Size: 1, SHA256: strings.Repeat("a", 64)}
+	}
+	inline, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inline) <= maxArchiveMetadataBytes {
+		t.Fatalf("test manifest is only %d bytes", len(inline))
+	}
+	if err := service.indexManifestFiles(context.Background(), &manifest, &state, time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rootBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.SchemaVersion != 3 || manifest.FileLayoutVersion != 2 || len(manifest.Files) != 0 || len(manifest.FileIndexes) < 2 || len(rootBytes) > maxArchiveMetadataBytes {
+		t.Fatalf("unexpected indexed root manifest: schema=%d layout=%d indexes=%d root-bytes=%d", manifest.SchemaVersion, manifest.FileLayoutVersion, len(manifest.FileIndexes), len(rootBytes))
+	}
+	if err := loadManifestFileIndexes(context.Background(), objects, &manifest, state.ObjectPrefix); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Files) != 100_000 || manifest.Files[99_999].Path == "" {
+		t.Fatalf("restored index entries=%d", len(manifest.Files))
+	}
+}
+
 func TestArchiveUsesSinglePutForFilesBelowMultipartThreshold(t *testing.T) {
 	content := []byte("small snapshot file")
 	source := &testRemoteSnapshotSource{files: map[string][]byte{"partition.dat": content}}

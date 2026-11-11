@@ -95,7 +95,12 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return Manifest{}, fmt.Errorf("decode manifest: %w", err)
 	}
-	if !manifest.Verified || (manifest.SchemaVersion != 1 && manifest.SchemaVersion != 2) || manifest.PartitionID != state.PartitionID ||
+	if manifest.SchemaVersion == 3 {
+		if err := loadManifestFileIndexes(ctx, objects, &manifest, stateObjectPrefix(state)); err != nil {
+			return Manifest{}, err
+		}
+	}
+	if !manifest.Verified || (manifest.SchemaVersion < 1 || manifest.SchemaVersion > 3) || manifest.PartitionID != state.PartitionID ||
 		manifest.Region != state.Region || manifest.ClusterName != state.ClusterName || manifest.StorageID != state.StorageID || manifest.Partition != state.PartitionDate ||
 		manifest.AttemptID != state.Committed.AttemptID || manifest.ArchiveGeneration != state.CommittedGeneration ||
 		manifest.SourceInstance != state.Committed.SourceInstance || manifest.FencingToken != state.Committed.FencingToken ||
@@ -128,7 +133,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	}()
 
 	prefix := stateObjectPrefix(state) + "data/"
-	if manifest.SchemaVersion == 2 {
+	if manifest.SchemaVersion == 2 || (manifest.SchemaVersion == 3 && manifest.FileLayoutVersion == 2) {
 		if err := restoreManifestV2(ctx, objects, manifest, stage, prefix); err != nil {
 			return Manifest{}, err
 		}
@@ -197,6 +202,58 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	}
 	published = true
 	return manifest, nil
+}
+
+func loadManifestFileIndexes(ctx context.Context, objects ObjectStore, manifest *Manifest, attemptPrefix string) error {
+	if len(manifest.Files) != 0 || len(manifest.FileIndexes) == 0 || (manifest.FileLayoutVersion != 1 && manifest.FileLayoutVersion != 2) {
+		return errors.New("schema v3 manifest must reference file indexes and declare a valid file layout")
+	}
+	seenKeys := make(map[string]struct{}, len(manifest.FileIndexes))
+	var total int
+	for _, index := range manifest.FileIndexes {
+		if !strings.HasPrefix(index.Key, attemptPrefix+"indexes/") || index.Size < 0 || index.Size > maxArchiveMetadataBytes || index.FileCount < 1 || !isSHA256(index.SHA256) {
+			return errors.New("manifest contains an invalid file index reference")
+		}
+		if _, exists := seenKeys[index.Key]; exists {
+			return fmt.Errorf("manifest contains duplicate file index key %q", index.Key)
+		}
+		seenKeys[index.Key] = struct{}{}
+		if objectLockRequired(objects) && index.VersionID == "" {
+			return fmt.Errorf("file index %q has no exact object version", index.Key)
+		}
+		body, actual, err := objects.Get(ctx, index.Key, index.VersionID)
+		if err != nil {
+			return fmt.Errorf("read file index %q: %w", index.Key, err)
+		}
+		if actual.Key != index.Key || actual.VersionID != index.VersionID || actual.Size != index.Size {
+			_ = body.Close()
+			return fmt.Errorf("file index metadata mismatch for %q", index.Key)
+		}
+		if objectLockRequired(objects) {
+			if err := requireRetention(actual.RetainUntil, index.RetainUntil, "file index "+index.Key); err != nil {
+				_ = body.Close()
+				return err
+			}
+		}
+		data, err := io.ReadAll(io.LimitReader(body, index.Size+1))
+		closeErr := body.Close()
+		if err != nil || closeErr != nil || int64(len(data)) != index.Size || sha256Hex(data) != index.SHA256 {
+			return fmt.Errorf("file index failed size or SHA-256 verification: %q", index.Key)
+		}
+		var decoded struct {
+			SchemaVersion int         `json:"schema_version"`
+			Files         []FileEntry `json:"files"`
+		}
+		if err := json.Unmarshal(data, &decoded); err != nil || decoded.SchemaVersion != 1 || len(decoded.Files) != index.FileCount {
+			return fmt.Errorf("file index has invalid schema or file count: %q", index.Key)
+		}
+		manifest.Files = append(manifest.Files, decoded.Files...)
+		total += len(decoded.Files)
+	}
+	if total != manifest.FileCount {
+		return fmt.Errorf("manifest file indexes contain %d entries, want %d", total, manifest.FileCount)
+	}
+	return nil
 }
 
 func restoreManifestV2(ctx context.Context, objects ObjectStore, manifest Manifest, stage, prefix string) error {

@@ -24,7 +24,7 @@
 
 快照文件小于 `LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES`（默认 5 MiB）时使用单次 PutObject，避免大量小文件承担 multipart 的多次 S3 请求；达到阈值的文件使用可恢复 multipart。分区状态对已完成对象引用按 `LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS`（默认 100 个）批量 CAS 保存，multipart 的 Upload ID 和分片进度仍在每片后立即保存。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率；`LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` 限制一次归档任务中的快照读取、源文件哈希、multipart 分片校验/上传读取和 S3 对象复核读取，设为 `0` 表示不限速。两项限速都只在当前进程/任务内生效，不提供跨多副本的全局带宽配额。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。无论单次上传还是 multipart，都会保留 SHA-256 和上传后对象校验。
 
-小文件打包使用 `archive.pack.enabled` opt-in 配置（默认关闭）；启用后，小于 `smallFilesBelowBytes` 的文件写入未压缩 tar pack，pack 目标大小由 `targetSizeBytes` 控制。manifest schema v2 用 `storage: raw|pack` 标识文件来源，并保存 pack ID、数据偏移、长度和文件 SHA-256；pack 对象另有整体 SHA-256。恢复器同时支持 schema v1 原始对象和 schema v2 混合格式，按 manifest 识别存储方式并验证 SHA-256。启用前应先部署包含 v2 恢复支持的版本。
+小文件打包使用 `archive.pack.enabled` opt-in 配置（默认关闭）；启用后，小于 `smallFilesBelowBytes` 的文件写入未压缩 tar pack，pack 目标大小由 `targetSizeBytes` 控制。manifest schema v2 用 `storage: raw|pack` 标识文件来源，并保存 pack ID、数据偏移、长度和文件 SHA-256；pack 对象另有整体 SHA-256。文件清单超过单对象元数据限制时，schema v3 根 manifest 会引用有 SHA-256 和版本校验的分片索引对象，并通过 `file_layout_version` 指明索引条目的布局。恢复器支持 schema v1 原始对象、schema v2 混合格式和 schema v3 分片清单。启用 pack 前应先部署包含相应恢复支持的版本。
 
 `archive.DownloadCommittedArchive` 和 `logvault restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
 

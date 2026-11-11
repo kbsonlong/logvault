@@ -39,6 +39,7 @@ type Config struct {
 const (
 	minS3UploadPartSize             int64 = 5 << 20
 	maxS3UploadPartSize             int64 = 5 << 30
+	maxManifestIndexBytes           int   = 8 << 20
 	defaultMultipartThreshold       int64 = minS3UploadPartSize
 	defaultStatePersistEveryObjects       = 100
 )
@@ -247,9 +248,15 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return State{}, fmt.Errorf("record verified archive: %w", err)
 	}
 
+	if err := s.indexManifestFiles(ctx, &manifest, &state, retainUntil); err != nil {
+		return s.fail(ctx, state, etag, fmt.Errorf("write manifest file indexes: %w", err))
+	}
 	manifestBytes, err := json.Marshal(manifest)
 	if err != nil {
 		return State{}, fmt.Errorf("encode manifest: %w", err)
+	}
+	if len(manifestBytes) > maxArchiveMetadataBytes {
+		return s.fail(ctx, state, etag, fmt.Errorf("root manifest exceeds %d MiB metadata limit", maxArchiveMetadataBytes>>20))
 	}
 	manifestKey := stateObjectPrefix(state) + "manifest.json"
 	manifestRef, err := s.putImmutable(ctx, manifestKey, manifestBytes, retainUntil)
@@ -281,6 +288,70 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return committed, err
 	}
 	return s.cleanupSnapshots(ctx, committed)
+}
+
+func (s *Service) indexManifestFiles(ctx context.Context, manifest *Manifest, state *State, retainUntil time.Time) error {
+	inline, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if len(inline) <= maxArchiveMetadataBytes {
+		return nil
+	}
+	layoutVersion := 1
+	if manifest.SchemaVersion == 2 {
+		layoutVersion = 2
+	}
+	files := manifest.Files
+	manifest.Files = nil
+	manifest.SchemaVersion = 3
+	manifest.FileLayoutVersion = layoutVersion
+	var batch []FileEntry
+	var batchBytes int
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		body, err := json.Marshal(struct {
+			SchemaVersion int         `json:"schema_version"`
+			Files         []FileEntry `json:"files"`
+		}{1, batch})
+		if err != nil {
+			return err
+		}
+		if len(body) > maxManifestIndexBytes {
+			return fmt.Errorf("file index exceeds %d MiB limit", maxManifestIndexBytes>>20)
+		}
+		key := fmt.Sprintf("%sindexes/files-%06d.json", stateObjectPrefix(*state), len(manifest.FileIndexes))
+		ref, err := s.putImmutable(ctx, key, body, retainUntil)
+		if err != nil {
+			return fmt.Errorf("upload file index %s: %w", key, err)
+		}
+		manifest.FileIndexes = append(manifest.FileIndexes, FileIndexRef{
+			Key: ref.Key, VersionID: ref.VersionID, Size: ref.Size,
+			SHA256: ref.SHA256, FileCount: len(batch), RetainUntil: ref.RetainUntil,
+		})
+		batch = nil
+		batchBytes = 0
+		return nil
+	}
+	for _, entry := range files {
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		if len(batch) > 0 && batchBytes+len(encoded)+1 > maxManifestIndexBytes-1024 {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		batch = append(batch, entry)
+		batchBytes += len(encoded) + 1
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Service) uploadPacks(ctx context.Context, files []localFile, partitionDate, attemptID string, retainUntil time.Time, state *State, etag *string, manifest *Manifest) error {

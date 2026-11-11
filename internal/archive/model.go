@@ -127,8 +127,8 @@ type MultipartPart struct {
 
 type FileEntry struct {
 	// Key, VersionID, and RetainUntil identify a standalone object in schema v1
-	// and for raw entries in schema v2. Path is the restored relative path.
-	// PackID and the byte range identify packed file contents in schema v2.
+	// and for raw entries in the v2 file layout. Path is the restored relative
+	// path. PackID and the byte range identify packed contents in that layout.
 	Key         string    `json:"key,omitempty"`
 	Path        string    `json:"path,omitempty"`
 	Storage     string    `json:"storage,omitempty"`
@@ -152,24 +152,37 @@ type PackEntry struct {
 	RetainUntil time.Time `json:"retain_until,omitempty"`
 }
 
+// FileIndexRef points to a bounded immutable file-index object referenced by a
+// schema v3 root manifest.
+type FileIndexRef struct {
+	Key         string    `json:"key"`
+	VersionID   string    `json:"version_id,omitempty"`
+	Size        int64     `json:"size"`
+	SHA256      string    `json:"sha256"`
+	FileCount   int       `json:"file_count"`
+	RetainUntil time.Time `json:"retain_until,omitempty"`
+}
+
 type Manifest struct {
-	SchemaVersion     int         `json:"schema_version"`
-	Project           string      `json:"project"`
-	Region            string      `json:"region"`
-	ClusterName       string      `json:"cluster_name,omitempty"`
-	StorageID         string      `json:"storage_id,omitempty"`
-	Partition         string      `json:"partition"`
-	PartitionID       string      `json:"partition_id"`
-	SourceInstance    string      `json:"source_instance"`
-	AttemptID         string      `json:"attempt_id"`
-	ArchiveGeneration int64       `json:"archive_generation"`
-	FencingToken      int64       `json:"fencing_token"`
-	RetainUntil       time.Time   `json:"retain_until"`
-	FileCount         int         `json:"file_count"`
-	Files             []FileEntry `json:"files"`
-	Packs             []PackEntry `json:"packs,omitempty"`
-	Verified          bool        `json:"verified"`
-	CreatedAt         time.Time   `json:"created_at"`
+	SchemaVersion     int            `json:"schema_version"`
+	Project           string         `json:"project"`
+	Region            string         `json:"region"`
+	ClusterName       string         `json:"cluster_name,omitempty"`
+	StorageID         string         `json:"storage_id,omitempty"`
+	Partition         string         `json:"partition"`
+	PartitionID       string         `json:"partition_id"`
+	SourceInstance    string         `json:"source_instance"`
+	AttemptID         string         `json:"attempt_id"`
+	ArchiveGeneration int64          `json:"archive_generation"`
+	FencingToken      int64          `json:"fencing_token"`
+	RetainUntil       time.Time      `json:"retain_until"`
+	FileCount         int            `json:"file_count"`
+	Files             []FileEntry    `json:"files,omitempty"`
+	Packs             []PackEntry    `json:"packs,omitempty"`
+	FileIndexes       []FileIndexRef `json:"file_indexes,omitempty"`
+	FileLayoutVersion int            `json:"file_layout_version,omitempty"`
+	Verified          bool           `json:"verified"`
+	CreatedAt         time.Time      `json:"created_at"`
 }
 
 type ArchiveLease interface {
