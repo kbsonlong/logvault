@@ -109,10 +109,16 @@ func (c *Client) ListPartitions(ctx context.Context) ([]string, error) {
 
 // DeleteSnapshot deletes a snapshot by the exact path returned by VictoriaLogs.
 func (c *Client) DeleteSnapshot(ctx context.Context, snapshotPath string) error {
-	if err := c.validateSnapshotPath(snapshotPath); err != nil {
+	exists, err := c.resolveSnapshotPath(snapshotPath)
+	if err != nil {
 		return fmt.Errorf("delete snapshot: %w", err)
 	}
-	_, err := c.request(ctx, "delete snapshot", "/internal/partition/snapshot/delete", url.Values{
+	if !exists {
+		// VictoriaLogs may expire snapshots automatically. Treat an already
+		// missing path as successfully cleaned up so archive state can converge.
+		return nil
+	}
+	_, err = c.request(ctx, "delete snapshot", "/internal/partition/snapshot/delete", url.Values{
 		"path": []string{snapshotPath},
 	}, false)
 	return err
@@ -181,6 +187,48 @@ func (c *Client) request(ctx context.Context, operation, endpoint string, query 
 }
 
 func (c *Client) validateSnapshotPath(snapshotPath string) error {
+	if err := c.validateSnapshotPathSyntax(snapshotPath); err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(snapshotPath)
+	if err != nil {
+		return errors.New("snapshot path does not resolve")
+	}
+	return c.validateResolvedPath(resolved, false)
+}
+
+// resolveSnapshotPath validates a path returned by VictoriaLogs and reports
+// whether it still exists. For missing snapshots, it resolves the nearest
+// existing ancestor to keep symlink escapes outside the storage root rejected.
+func (c *Client) resolveSnapshotPath(snapshotPath string) (bool, error) {
+	if err := c.validateSnapshotPathSyntax(snapshotPath); err != nil {
+		return false, err
+	}
+	resolved, err := filepath.EvalSymlinks(snapshotPath)
+	if err == nil {
+		return true, c.validateResolvedPath(resolved, false)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return false, errors.New("resolve snapshot path")
+	}
+	ancestor := filepath.Dir(snapshotPath)
+	for {
+		resolvedAncestor, ancestorErr := filepath.EvalSymlinks(ancestor)
+		if ancestorErr == nil {
+			return false, c.validateResolvedPath(resolvedAncestor, true)
+		}
+		if !errors.Is(ancestorErr, os.ErrNotExist) {
+			return false, errors.New("resolve snapshot path ancestor")
+		}
+		next := filepath.Dir(ancestor)
+		if next == ancestor {
+			return false, errors.New("snapshot path has no existing ancestor")
+		}
+		ancestor = next
+	}
+}
+
+func (c *Client) validateSnapshotPathSyntax(snapshotPath string) error {
 	if snapshotPath == "" || len(snapshotPath) > maxSnapshotPath {
 		return errors.New("snapshot path is empty or too long")
 	}
@@ -200,12 +248,12 @@ func (c *Client) validateSnapshotPath(snapshotPath string) error {
 	if !filepath.IsAbs(snapshotPath) || filepath.Clean(snapshotPath) != snapshotPath {
 		return errors.New("snapshot path is not canonical")
 	}
-	resolved, err := filepath.EvalSymlinks(snapshotPath)
-	if err != nil {
-		return errors.New("snapshot path does not resolve")
-	}
+	return nil
+}
+
+func (c *Client) validateResolvedPath(resolved string, allowRoot bool) error {
 	rel, err := filepath.Rel(c.root, resolved)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if err != nil || (!allowRoot && rel == ".") || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return errors.New("snapshot path is outside the configured storage root")
 	}
 	return nil

@@ -110,6 +110,30 @@ func TestSnapshotPathsMustResolveInsideStorageRoot(t *testing.T) {
 	if err := client.DeleteSnapshot(context.Background(), linkPath); err == nil {
 		t.Fatal("DeleteSnapshot accepted a symlink escaping the storage root")
 	}
+	if err := client.DeleteSnapshot(context.Background(), filepath.Join(linkPath, "missing")); err == nil {
+		t.Fatal("DeleteSnapshot accepted a missing path below a symlink escaping the storage root")
+	}
+}
+
+func TestDeleteMissingSnapshotIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, nil, "", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(root, "snapshots", "20261107")
+	if err := client.DeleteSnapshot(context.Background(), missing); err != nil {
+		t.Fatalf("DeleteSnapshot(missing) = %v, want success", err)
+	}
+	if calls != 0 {
+		t.Fatalf("delete API calls = %d, want no request for a missing snapshot", calls)
+	}
 }
 
 func TestErrorsDoNotLeakAuthKey(t *testing.T) {
