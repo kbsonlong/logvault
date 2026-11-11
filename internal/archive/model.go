@@ -95,13 +95,14 @@ type CommitRef struct {
 }
 
 type ObjectRef struct {
-	Bucket      string    `json:"bucket"`
-	Key         string    `json:"key"`
-	VersionID   string    `json:"version_id"`
-	ETag        string    `json:"etag,omitempty"`
-	Size        int64     `json:"size"`
-	SHA256      string    `json:"sha256"`
-	RetainUntil time.Time `json:"retain_until"`
+	Bucket         string    `json:"bucket"`
+	Key            string    `json:"key"`
+	VersionID      string    `json:"version_id"`
+	ETag           string    `json:"etag,omitempty"`
+	Size           int64     `json:"size"`
+	SHA256         string    `json:"sha256"`
+	ChecksumSHA256 string    `json:"-"` // transient S3 upload response checksum
+	RetainUntil    time.Time `json:"retain_until"`
 }
 
 // MultipartCheckpoint is durable progress for one snapshot file. S3 remains

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -214,6 +215,7 @@ func TestArchiveUsesSinglePutForFilesBelowMultipartThreshold(t *testing.T) {
 	content := []byte("small snapshot file")
 	source := &testRemoteSnapshotSource{files: map[string][]byte{"partition.dat": content}}
 	objects := newTestMultipartStore()
+	objects.returnChecksum = true
 	service := testService("", source, newTestStateStore(), objects)
 	service.Config.SnapshotRoot = ""
 
@@ -229,6 +231,9 @@ func TestArchiveUsesSinglePutForFilesBelowMultipartThreshold(t *testing.T) {
 	}
 	if objects.putCalls != 3 {
 		t.Fatalf("PutImmutable calls = %d, want data + manifest + commit", objects.putCalls)
+	}
+	if objects.getCalls != 0 {
+		t.Fatalf("small-file uploads performed %d readback GETs, want none with verified S3 checksum", objects.getCalls)
 	}
 }
 
@@ -782,10 +787,12 @@ type storedObject struct {
 }
 
 type testObjectStore struct {
-	values   map[string]storedObject
-	nextVer  int
-	failGet  bool
-	putCalls int
+	values         map[string]storedObject
+	nextVer        int
+	failGet        bool
+	putCalls       int
+	getCalls       int
+	returnChecksum bool
 }
 
 func newTestObjectStore() *testObjectStore {
@@ -810,11 +817,15 @@ func (s *testObjectStore) PutImmutable(_ context.Context, key string, body io.Re
 	}
 	s.nextVer++
 	ref := ObjectRef{Bucket: "test", Key: key, VersionID: fmt.Sprint(s.nextVer), Size: size, SHA256: digest, RetainUntil: retainUntil}
+	if s.returnChecksum {
+		ref.ChecksumSHA256 = base64.StdEncoding.EncodeToString(sum[:])
+	}
 	s.values[key] = storedObject{content: content, ref: ref, retainUntil: retainUntil}
 	return ref, nil
 }
 
 func (s *testObjectStore) Get(_ context.Context, key, versionID string) (io.ReadCloser, ObjectRef, error) {
+	s.getCalls++
 	if s.failGet {
 		return nil, ObjectRef{}, errors.New("test remote read failure")
 	}

@@ -159,7 +159,7 @@ func archiveMultipartPart(part s3store.MultipartPart) MultipartPart {
 func archiveObjectRef(ref s3store.ObjectRef, digest string, retainUntil time.Time) ObjectRef {
 	return ObjectRef{
 		Bucket: ref.Bucket, Key: ref.Key, VersionID: ref.VersionID,
-		ETag: ref.ETag, Size: ref.ContentLength, SHA256: digest,
+		ETag: ref.ETag, Size: ref.ContentLength, SHA256: digest, ChecksumSHA256: ref.ChecksumSHA256,
 		RetainUntil: retainUntil,
 	}
 }

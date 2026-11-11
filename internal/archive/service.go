@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -630,6 +631,12 @@ func (s *Service) uploadFile(ctx context.Context, partitionDate, attemptID strin
 		return ObjectRef{}, closeErr
 	}
 	ref.SHA256 = digest
+	// PutObject already verifies the exact request body locally, and S3's
+	// returned SHA-256 verifies the stored object. When S3 also returns the
+	// immutable version ID, a second full-object GET adds no integrity check.
+	if ref.VersionID != "" && ref.ChecksumSHA256 == base64.StdEncoding.EncodeToString(hash.Sum(nil)) {
+		return ref, nil
+	}
 	body, actual, err := s.Objects.Get(ctx, ref.Key, ref.VersionID)
 	if err != nil {
 		return ObjectRef{}, fmt.Errorf("read uploaded object version %s: %w", ref.Key, err)
