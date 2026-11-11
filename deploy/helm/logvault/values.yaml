@@ -43,6 +43,10 @@ archive:
     enabled: true
     type: ClusterIP
   localReadBytesPerSecond: 0
+  # Files smaller than this use one PutObject; larger files use resumable multipart.
+  multipartThresholdBytes: 5242880
+  # Batch completed object references in state CAS; multipart checkpoints stay immediate.
+  statePersistEveryObjects: 100
   s3UploadBytesPerSecond: 0
   snapshotRoot: /storage
   victoriaLogsURL: http://127.0.0.1:9428

@@ -22,7 +22,7 @@
 
 当前 `S3StateStore` 使用独立的可变 Bucket 和条件写入实现状态 CAS；状态记录不能写入启用了默认 Compliance 保留的归档 Bucket。目标设计允许用 DynamoDB 等状态存储实现相同的条件更新语义，生产环境的状态存储选型、权限和故障恢复仍需落地。
 
-快照文件通过 multipart 分片上传，分区状态持久化 Upload ID 和分片进度。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率；`LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` 限制一次归档任务中的快照读取、源文件哈希、multipart 分片校验/上传读取和 S3 对象复核读取，设为 `0` 表示不限速。两项限速都只在当前进程/任务内生效，不提供跨多副本的全局带宽配额。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
+快照文件小于 `LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES`（默认 5 MiB）时使用单次 PutObject，避免大量小文件承担 multipart 的多次 S3 请求；达到阈值的文件使用可恢复 multipart。分区状态对已完成对象引用按 `LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS`（默认 100 个）批量 CAS 保存，multipart 的 Upload ID 和分片进度仍在每片后立即保存。任务重启后以 S3 `ListParts` 的结果为准补齐未完成部分；完成后仍会读取精确对象版本并核对 SHA-256。`s3store.Config.UploadBytesPerSecond` 限制单个 `Store` 实例的 S3 上传字节速率；`LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND` 限制一次归档任务中的快照读取、源文件哈希、multipart 分片校验/上传读取和 S3 对象复核读取，设为 `0` 表示不限速。两项限速都只在当前进程/任务内生效，不提供跨多副本的全局带宽配额。分片大小默认为 8 MiB，S3 非末尾分片不得小于 5 MiB。
 
 `archive.DownloadCommittedArchive` 和 `logvault restore` 可以按状态中的权威 generation 读取精确提交和对象版本，校验 Manifest、留存信息、文件大小与 SHA-256，并将快照写入新的隔离目录；命令不会覆盖已有目录，也不会直接改写 VictoriaLogs 数据目录。已用 VictoriaLogs v1.53.0 和本地 MinIO 完成快照归档、恢复到新实例并查询 marker 的集成演练；目标生产版本、部署配置、超过在线保留期后的恢复、重启及保留清理周期复查和批准的 RTO 证据仍待验证。
 

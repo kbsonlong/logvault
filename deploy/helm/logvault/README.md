@@ -135,6 +135,8 @@ Important values:
 | `archive.scheduleUTC` | Daily schedule in UTC; defaults to `02:00` |
 | `archive.timezone` / `victoriaLogs.timezone` | Must be identical; defaults to `UTC` |
 | `archive.s3.archiveBucket` | Immutable archive objects; Object Lock is enabled for bundled MinIO |
+| `archive.multipartThresholdBytes` | Files smaller than this use one PutObject; default `5242880` (5 MiB) |
+| `archive.statePersistEveryObjects` | Batch size for completed object references in state CAS; default `100`; multipart checkpoints remain immediate |
 | `archive.s3.stateBucket` | Mutable scheduler/commit state; must differ from archive bucket |
 | `archive.s3.kmsKeyID` | Optional AWS SSE-KMS key ID; leave empty for MinIO |
 | `archive.s3.existingSecret` | Secret containing keys named by `accessKeyKey` and `secretKeyKey` |

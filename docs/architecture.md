@@ -72,10 +72,15 @@ sequenceDiagram
   P->>V: 创建日期快照并读取本地文件
   P->>T: CAS 保存快照状态与 multipart 检查点
   loop 每个快照文件
-    P->>S: 上传不可变对象
+    alt 文件小于 multipart 阈值
+      P->>S: 单次 PutObject
+    else 文件达到阈值
+      P->>S: 可恢复 multipart 上传
+      P->>T: 每片 CAS 保存 checkpoint
+    end
     S-->>P: 对象版本
     P->>S: 按精确版本复读并校验大小和 SHA-256
-    P->>T: CAS 记录上传进度
+    P->>T: 按批次 CAS 记录完成对象
   end
   P->>S: 写入 Manifest
   P->>T: CAS 持久化 pending commit 决策
@@ -89,7 +94,7 @@ sequenceDiagram
 1. 健康检查通过后才参与选主；获胜后再次检查。VictoriaLogs 不健康、Lease 失效或进程收到 SIGTERM 时，取消调度与当前任务。
 2. Leader Lease 负责从 Archive 容器中选择调度副本：复制模式下同一副本组共享一个 Lease；分布式集群模式下每个 cluster/storage 成员单独选主。分区 Lease 负责同一归档分区互斥；State Bucket 的 ETag CAS 负责持久化并发保护。三者不能互相替代。
 3. 归档对象不可变。状态 Bucket 必须支持条件写且不能启用阻止覆盖的默认 Object Lock；归档 Bucket 启用版本控制和 Object Lock。
-4. multipart 上传进度写入状态对象。进程重启后通过 S3 `ListParts` 对账；上传中断不能被当作已提交归档。
+4. 达到阈值的 multipart 上传进度写入状态对象。进程重启后通过 S3 `ListParts` 对账；上传中断不能被当作已提交归档。小文件使用单次 PutObject，上传后仍校验大小和 SHA-256。已完成对象引用默认每 100 个批量写入状态，循环结束时强制刷新剩余引用。
 5. `COMMIT_DECIDED` 是持久化决定。恢复者必须完成同一 Manifest、Commit 与 generation，不能在恢复时切换 attempt。
 6. 已提交分区不可由普通重试覆盖。迟到数据的补档/替换需要人工制定并执行独立运维流程；当前实现不会自动判断迟到数据或替换权威 generation。
 7. Restore 只读取状态中权威 generation 引用的对象版本，校验 Commit、Manifest、大小和 SHA-256，并写入一个不存在的新目录；不覆盖在线 VictoriaLogs 数据目录。

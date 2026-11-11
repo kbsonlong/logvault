@@ -32,6 +32,8 @@ data:
   LOGVAULT_ARCHIVE_LEADER_ELECTION: {{ .Values.archive.leaderElection | quote }}
   LOGVAULT_ARCHIVE_METRICS_ADDR: {{ .Values.archive.metricsAddress | quote }}
   LOGVAULT_ARCHIVE_LOCAL_READ_BYTES_PER_SECOND: {{ .Values.archive.localReadBytesPerSecond | quote }}
+  LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES: {{ int .Values.archive.multipartThresholdBytes | quote }}
+  LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS: {{ int .Values.archive.statePersistEveryObjects | quote }}
   LOGVAULT_S3_UPLOAD_BYTES_PER_SECOND: {{ if gt (int .Values.archive.s3UploadBytesPerSecond) 0 }}{{ .Values.archive.s3UploadBytesPerSecond | quote }}{{ else }}""{{ end }}
   LOGVAULT_ARCHIVE_BUCKET: {{ .Values.archive.s3.archiveBucket | quote }}
   LOGVAULT_STATE_BUCKET: {{ .Values.archive.s3.stateBucket | quote }}

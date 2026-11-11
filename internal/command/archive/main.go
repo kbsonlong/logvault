@@ -47,6 +47,8 @@ type config struct {
 	secretKey                 string
 	sessionToken              string
 	kmsKeyID                  string
+	multipartThreshold        int64
+	statePersistEveryObjects  int
 	uploadRate                int64
 	localReadRate             int64
 	retentionDays             int
@@ -123,6 +125,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		Config: archive.Config{
 			Region: cfg.region, ClusterName: cfg.clusterName, StorageID: cfg.storageID, SourceInstance: cfg.source,
 			SnapshotRoot: cfg.snapshotRoot, RetentionDays: cfg.retentionDays,
+			MultipartThreshold: cfg.multipartThreshold, StatePersistEveryObjects: cfg.statePersistEveryObjects,
 			LocalReadBytesPerSecond: cfg.localReadRate,
 		},
 		Source: source, Objects: archive.S3Objects{Store: archiveStore},
@@ -352,6 +355,18 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		cfg.localReadRate, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || cfg.localReadRate < 0 {
 			return config{}, errors.New("local archive read rate must be a non-negative integer")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES")); raw != "" {
+		cfg.multipartThreshold, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || cfg.multipartThreshold < 0 {
+			return config{}, errors.New("multipart threshold must be a non-negative integer")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS")); raw != "" {
+		cfg.statePersistEveryObjects, err = strconv.Atoi(raw)
+		if err != nil || cfg.statePersistEveryObjects < 0 {
+			return config{}, errors.New("state persist object batch must be a non-negative integer")
 		}
 	}
 	retentionRaw, err := get("LOGVAULT_RETENTION_DAYS")

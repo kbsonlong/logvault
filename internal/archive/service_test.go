@@ -135,6 +135,60 @@ func TestArchiveReadsRemoteSnapshotFilesWithoutLocalRoot(t *testing.T) {
 	}
 }
 
+func TestArchiveUsesSinglePutForFilesBelowMultipartThreshold(t *testing.T) {
+	content := []byte("small snapshot file")
+	source := &testRemoteSnapshotSource{files: map[string][]byte{"partition.dat": content}}
+	objects := newTestMultipartStore()
+	service := testService("", source, newTestStateStore(), objects)
+	service.Config.SnapshotRoot = ""
+
+	got, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusCommitted {
+		t.Fatalf("archive status = %s, want committed", got.Status)
+	}
+	if objects.beginCalls != 0 {
+		t.Fatalf("small file started %d multipart uploads, want none", objects.beginCalls)
+	}
+	if objects.putCalls != 3 {
+		t.Fatalf("PutImmutable calls = %d, want data + manifest + commit", objects.putCalls)
+	}
+}
+
+func TestArchiveBatchesCompletedObjectStatePersistence(t *testing.T) {
+	source := &testRemoteSnapshotSource{files: map[string][]byte{
+		"a.dat": []byte("a"), "b.dat": []byte("b"), "c.dat": []byte("c"),
+	}}
+	states := newTestStateStore()
+	service := testService("", source, states, newTestObjectStore())
+	service.Config.SnapshotRoot = ""
+	service.Config.StatePersistEveryObjects = 2
+
+	got, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusCommitted || len(got.AttemptObjects) != 3 {
+		t.Fatalf("archive state = %s with %d objects, want committed with 3 objects", got.Status, len(got.AttemptObjects))
+	}
+	var sawBatch, sawFinal bool
+	for _, n := range states.attemptObjectLengths {
+		switch n {
+		case 1:
+			t.Fatalf("completed object state was persisted one object at a time")
+		case 2:
+			sawBatch = true
+		case 3:
+			sawFinal = true
+		}
+	}
+	if !sawBatch || !sawFinal {
+		t.Fatalf("state persistence lengths = %v, want a batch of 2 and final flush of 3", states.attemptObjectLengths)
+	}
+}
+
 func TestArchiveResumesMultipartUploadFromRemoteSnapshotSource(t *testing.T) {
 	content := bytes.Repeat([]byte("r"), int(minS3UploadPartSize)+1)
 	source := &testRemoteSnapshotSource{files: map[string][]byte{"partition.dat": content}}
@@ -218,6 +272,15 @@ func TestArchiveRejectsNegativeLocalReadRate(t *testing.T) {
 	service.Config.LocalReadBytesPerSecond = -1
 	if _, err := service.Archive(context.Background(), "20261019"); err == nil || !strings.Contains(err.Error(), "local read rate") {
 		t.Fatalf("Archive with negative local read rate = %v, want validation error", err)
+	}
+}
+
+func TestArchiveRejectsMultipartThresholdBelowS3Minimum(t *testing.T) {
+	root := t.TempDir()
+	service := testService(root, &testSnapshotSource{root: root}, newTestStateStore(), newTestObjectStore())
+	service.Config.MultipartThreshold = minS3UploadPartSize - 1
+	if _, err := service.Archive(context.Background(), "20261019"); err == nil || !strings.Contains(err.Error(), "multipart threshold") {
+		t.Fatalf("Archive with undersized multipart threshold = %v, want validation error", err)
 	}
 }
 
@@ -571,9 +634,10 @@ func (s *testSnapshotSource) DeleteSnapshot(_ context.Context, path string) erro
 }
 
 type testStateStore struct {
-	states      map[string]State
-	etags       map[string]int
-	failNextCAS bool
+	states               map[string]State
+	etags                map[string]int
+	failNextCAS          bool
+	attemptObjectLengths []int
 }
 
 func newTestStateStore() *testStateStore {
@@ -605,6 +669,7 @@ func (s *testStateStore) CompareAndSwap(_ context.Context, state State, etag str
 	if _, ok := s.states[state.PartitionID]; !ok || etag != fmt.Sprint(s.etags[state.PartitionID]) {
 		return "", ErrConflict
 	}
+	s.attemptObjectLengths = append(s.attemptObjectLengths, len(state.AttemptObjects))
 	s.etags[state.PartitionID]++
 	s.states[state.PartitionID] = cloneTestState(state)
 	return fmt.Sprint(s.etags[state.PartitionID]), nil
@@ -645,9 +710,10 @@ type storedObject struct {
 }
 
 type testObjectStore struct {
-	values  map[string]storedObject
-	nextVer int
-	failGet bool
+	values   map[string]storedObject
+	nextVer  int
+	failGet  bool
+	putCalls int
 }
 
 func newTestObjectStore() *testObjectStore {
@@ -655,6 +721,7 @@ func newTestObjectStore() *testObjectStore {
 }
 
 func (s *testObjectStore) PutImmutable(_ context.Context, key string, body io.Reader, size int64, digest string, retainUntil time.Time) (ObjectRef, error) {
+	s.putCalls++
 	if _, ok := s.values[key]; ok {
 		return ObjectRef{}, ErrObjectAlreadyExists
 	}
@@ -701,6 +768,7 @@ type testMultipartStore struct {
 	abortErr       error
 	aborted        []string
 	onAbort        func(string)
+	beginCalls     int
 }
 
 func newTestMultipartStore() *testMultipartStore {
@@ -711,6 +779,7 @@ func newTestMultipartStore() *testMultipartStore {
 }
 
 func (s *testMultipartStore) BeginMultipart(_ context.Context, checkpoint MultipartCheckpoint) (MultipartCheckpoint, error) {
+	s.beginCalls++
 	s.nextVer++
 	checkpoint.Bucket = "test"
 	checkpoint.UploadID = fmt.Sprint(s.nextVer)
