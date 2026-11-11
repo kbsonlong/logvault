@@ -51,6 +51,8 @@ type config struct {
 	uploadRate                int64
 	localReadRate             int64
 	multipartThreshold        int64
+	packSmallFilesBelow       int64
+	packTargetSize            int64
 	statePersistEveryObjects  int
 	retentionDays             int
 	topology                  string
@@ -128,6 +130,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 			Region: cfg.region, ClusterName: cfg.clusterName, StorageID: cfg.storageID, SourceInstance: cfg.source,
 			SnapshotRoot: cfg.snapshotRoot, RetentionDays: cfg.retentionDays,
 			MultipartThreshold: cfg.multipartThreshold, StatePersistEveryObjects: cfg.statePersistEveryObjects,
+			PackSmallFilesBelow: cfg.packSmallFilesBelow, PackTargetSize: cfg.packTargetSize,
 			LocalReadBytesPerSecond: cfg.localReadRate,
 		},
 		Source: source, Objects: archive.S3Objects{Store: archiveStore},
@@ -368,6 +371,18 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		cfg.multipartThreshold, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || cfg.multipartThreshold < 0 {
 			return config{}, errors.New("multipart threshold must be a non-negative integer")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_PACK_SMALL_FILES_BELOW_BYTES")); raw != "" {
+		cfg.packSmallFilesBelow, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || cfg.packSmallFilesBelow < 0 {
+			return config{}, errors.New("pack small-files threshold must be a non-negative integer")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_PACK_TARGET_SIZE_BYTES")); raw != "" {
+		cfg.packTargetSize, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || cfg.packTargetSize < 1 {
+			return config{}, errors.New("pack target size must be a positive integer")
 		}
 	}
 	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS")); raw != "" {

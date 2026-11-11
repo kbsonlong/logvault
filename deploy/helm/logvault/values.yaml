@@ -54,6 +54,12 @@ archive:
   # Files smaller than this use a single PutObject. Multipart is reserved for
   # larger snapshot files because each multipart file requires several S3 calls.
   multipartThresholdBytes: 5242880
+  # Disabled until operators opt in. When enabled, smaller files are packed
+  # into deterministic uncompressed tar objects before upload.
+  pack:
+    enabled: false
+    smallFilesBelowBytes: 1048576
+    targetSizeBytes: 67108864
   # Persist completed-file references in batches to reduce state CAS traffic.
   # Multipart checkpoints remain persisted immediately for resumability.
   statePersistEveryObjects: 100
