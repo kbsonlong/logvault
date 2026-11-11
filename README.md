@@ -12,7 +12,7 @@
 
 ## 代码实现与本地验证
 
-仓库提供一个 `logvault` 可执行文件，通过 Cobra 子命令运行归档和恢复工具。生产在每个 VictoriaLogs storage Pod 中运行独立的 `logvault archive --schedule` 容器；复制模式下多个 Archive 共用 Lease，只归档一份健康副本；分布式集群模式下每个 `(cluster name, storage ID)` 使用独立 Lease 并归档自己的 shard。`logvault archive --partition <YYYYMMDD>` 保留为手动单次归档，恢复使用清单/状态中的完整分区 ID：`logvault restore --partition <partition-id> --destination <new-directory>`。唯一 CLI 入口位于 `cmd/logvault`，Docker 镜像只构建统一的 `/usr/local/bin/logvault`。
+仓库提供一个 `logvault` 可执行文件，通过 Cobra 子命令运行归档和恢复工具。生产在每个 VictoriaLogs storage Pod 中运行独立的 `logvault archive --schedule` 容器；复制模式下多个 Archive 共用 Lease，只归档一份健康副本；分布式集群模式下每个 `(cluster name, storage ID)` 使用独立 Lease 并归档自己的 shard。手动归档保留为单分区操作。Restore 既支持 `--partition <partition-id> --destination <new-directory>` 下载并验证单个快照，也支持 `--region <region> --from-date <date> --to-date <date> --storage-data-path <path>` 批量恢复日期范围并安装到全新的 VictoriaLogs 存储目录。唯一 CLI 入口位于 `cmd/logvault`，Docker 镜像只构建统一的 `/usr/local/bin/logvault`。
 
 组件职责、数据流、状态机、故障语义和开发步骤见[整体架构与开发指南](docs/architecture.md)。
 

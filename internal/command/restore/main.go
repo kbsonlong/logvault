@@ -33,19 +33,39 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 	flags := flag.NewFlagSet("logvault restore", flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.Usage = func() {
-		fmt.Fprintln(output, "usage: logvault restore --partition <partition-id> --destination <new-directory>")
+		fmt.Fprintln(output, "usage: logvault restore (--partition <partition-id> --destination <new-directory> | --region <region> --from-date <date> --to-date <date> --storage-data-path <path> [--cluster-name <name> --storage-id <id>])")
 		flags.PrintDefaults()
 	}
 	partition := flags.String("partition", "", "authoritative partition ID printed in the archive manifest/state")
 	destination := flags.String("destination", "", "new directory for the verified snapshot files")
+	region := flags.String("region", "", "archive region used in partition identity")
+	fromDate := flags.String("from-date", "", "first UTC partition date to restore, inclusive (eight digits)")
+	toDate := flags.String("to-date", "", "last UTC partition date to restore, inclusive (eight digits)")
+	storageDataPath := flags.String("storage-data-path", "", "VictoriaLogs storageDataPath; its partitions directory must be empty")
+	clusterName := flags.String("cluster-name", "", "optional VictoriaLogs cluster name for cluster-topology archives")
+	storageID := flags.String("storage-id", "", "optional VictoriaLogs storage ID for cluster-topology archives")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return fmt.Errorf("parse arguments: %w", err)
 	}
-	if flags.NArg() != 0 || strings.TrimSpace(*partition) == "" || strings.TrimSpace(*destination) == "" {
-		return errors.New("usage: logvault restore --partition <partition-id> --destination <new-directory>")
+	if flags.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+	legacyMode := strings.TrimSpace(*partition) != "" || strings.TrimSpace(*destination) != ""
+	rangeMode := strings.TrimSpace(*region) != "" || strings.TrimSpace(*fromDate) != "" ||
+		strings.TrimSpace(*toDate) != "" || strings.TrimSpace(*storageDataPath) != "" ||
+		strings.TrimSpace(*clusterName) != "" || strings.TrimSpace(*storageID) != ""
+	if legacyMode == rangeMode {
+		return errors.New("choose either --partition with --destination, or --region with --from-date, --to-date, and --storage-data-path")
+	}
+	if legacyMode && (strings.TrimSpace(*partition) == "" || strings.TrimSpace(*destination) == "") {
+		return errors.New("--partition and --destination must be used together")
+	}
+	if rangeMode && (strings.TrimSpace(*region) == "" || strings.TrimSpace(*fromDate) == "" ||
+		strings.TrimSpace(*toDate) == "" || strings.TrimSpace(*storageDataPath) == "") {
+		return errors.New("date-range restore requires --region, --from-date, --to-date, and --storage-data-path")
 	}
 	cfg, err := loadConfig(lookupEnv)
 	if err != nil {
@@ -59,12 +79,28 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 	if err != nil {
 		return fmt.Errorf("create state S3 client: %w", err)
 	}
-	manifest, err := archive.DownloadCommittedArchive(ctx, archive.S3StateStore{Store: stateStore}, archive.S3Objects{Store: archiveStore}, *partition, *destination)
-	if err != nil {
-		return fmt.Errorf("download committed archive: %w", err)
+	states := archive.S3StateStore{Store: stateStore}
+	objects := archive.S3Objects{Store: archiveStore}
+	if legacyMode {
+		manifest, err := archive.DownloadCommittedArchive(ctx, states, objects, strings.TrimSpace(*partition), strings.TrimSpace(*destination))
+		if err != nil {
+			return fmt.Errorf("download committed archive: %w", err)
+		}
+		_, err = fmt.Fprintf(output, "verified partition=%s generation=%d files=%d destination=%s\n", manifest.PartitionID, manifest.ArchiveGeneration, manifest.FileCount, *destination)
+		return err
 	}
-	_, err = fmt.Fprintf(output, "verified partition=%s generation=%d files=%d destination=%s\n", manifest.PartitionID, manifest.ArchiveGeneration, manifest.FileCount, *destination)
-	return err
+	manifests, err := archive.RestoreCommittedDateRange(ctx, states, objects,
+		strings.TrimSpace(*region), strings.TrimSpace(*clusterName), strings.TrimSpace(*storageID),
+		strings.TrimSpace(*fromDate), strings.TrimSpace(*toDate), strings.TrimSpace(*storageDataPath))
+	if err != nil {
+		return fmt.Errorf("restore committed date range: %w", err)
+	}
+	for _, manifest := range manifests {
+		if _, err := fmt.Fprintf(output, "restored partition=%s generation=%d files=%d destination=%s\n", manifest.PartitionID, manifest.ArchiveGeneration, manifest.FileCount, *storageDataPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func loadConfig(lookupEnv func(string) (string, bool)) (config, error) {

@@ -125,7 +125,7 @@ rtk go run ./cmd/logvault restore --help
 
 ## 7. 恢复已提交分区
 
-Restore 从可变状态 Bucket 找到权威 generation，按精确 S3 version ID 下载并验证。目标目录必须不存在。此操作生成已验证快照目录，不会直接写入运行中的 VictoriaLogs 数据目录。
+单分区 `--partition --destination` 模式从可变状态 Bucket 找到权威 generation，按精确 S3 version ID 下载并验证到一个新目录；它不会修改 VictoriaLogs 数据目录。需要直接恢复到一个全新的 VictoriaLogs 实例时，可使用日期范围模式。它会先恢复并校验范围内全部分区，再将完整 `partitions` 目录发布到 `--storage-data-path`。VictoriaLogs 必须保持停止状态，目标 `partitions` 目录必须不存在或为空；有已存在分区时命令会拒绝覆盖。
 
 ```sh
 LOGVAULT_S3_REGION=us-east-1 \
@@ -139,7 +139,25 @@ rtk go run ./cmd/logvault restore \
   --destination /tmp/logvault-restore-output
 ```
 
-生产恢复还需将快照放入兼容 VictoriaLogs 版本的新实例、查询验证目标分区，并记录 RTO 证据。
+恢复 2026-11-05 至 2026-11-09（含首尾）的 replicated 归档到新的 VictoriaLogs 数据目录：
+
+```sh
+LOGVAULT_S3_REGION=ap-east-1 \
+LOGVAULT_S3_ENDPOINT=http://localhost:9000 \
+LOGVAULT_S3_ACCESS_KEY=logvault-local \
+LOGVAULT_S3_SECRET_KEY=logvault-local-secret \
+LOGVAULT_ARCHIVE_BUCKET=logvault-archive-local \
+LOGVAULT_STATE_BUCKET=logvault-archive-local \
+rtk go run ./cmd/logvault restore \
+  --region ap-east-1-pack \
+  --from-date 20261105 \
+  --to-date 20261109 \
+  --storage-data-path /tmp/victorialogs-restore/storage
+```
+
+日期范围按 UTC 日历日解释，最多 3660 天。命令将为每一天查找完整 partition ID（replicated 模式为 `<region>/<date>`），要求每一天均有已提交归档，并验证精确 S3 对象版本和 SHA-256。只有全部恢复成功后，才会一次性发布 `storage/partitions`。对于 cluster topology，可同时传入 `--cluster-name` 和 `--storage-id`；二者必须一起指定。容器中运行 restore 的 UID/GID 应与 VictoriaLogs 进程匹配，以便其读取恢复文件。
+
+生产恢复后仍需使用兼容的 VictoriaLogs 版本启动新实例、查询验证目标分区，并记录 RTO 证据。
 
 ## 8. 真实 VictoriaLogs 恢复演练
 

@@ -204,6 +204,128 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	return manifest, nil
 }
 
+// RestoreCommittedDateRange downloads and verifies every committed partition in
+// the inclusive date range, then publishes the complete partitions directory
+// into an otherwise empty VictoriaLogs storage path. The VictoriaLogs process
+// must not be running against storageDataPath during this operation.
+func RestoreCommittedDateRange(ctx context.Context, states StateStore, objects ObjectStore, region, clusterName, storageID, fromDate, toDate, storageDataPath string) ([]Manifest, error) {
+	if states == nil || objects == nil {
+		return nil, errors.New("archive state and object stores are required")
+	}
+	region = strings.TrimSpace(region)
+	clusterName = strings.TrimSpace(clusterName)
+	storageID = strings.TrimSpace(storageID)
+	if region == "" {
+		return nil, errors.New("archive region is required")
+	}
+	if (clusterName == "") != (storageID == "") {
+		return nil, errors.New("cluster name and storage ID must be configured together")
+	}
+	from, err := time.Parse("20060102", strings.TrimSpace(fromDate))
+	if err != nil || from.Format("20060102") != strings.TrimSpace(fromDate) {
+		return nil, errors.New("from date is invalid; expected an eight-digit date")
+	}
+	to, err := time.Parse("20060102", strings.TrimSpace(toDate))
+	if err != nil || to.Format("20060102") != strings.TrimSpace(toDate) {
+		return nil, errors.New("to date is invalid; expected an eight-digit date")
+	}
+	if to.Before(from) {
+		return nil, errors.New("to date must be on or after from date")
+	}
+	if strings.TrimSpace(storageDataPath) == "" {
+		return nil, errors.New("VictoriaLogs storage data path is required")
+	}
+
+	var dates []time.Time
+	for date := from; !date.After(to); date = date.AddDate(0, 0, 1) {
+		dates = append(dates, date)
+		if len(dates) > 3660 {
+			return nil, errors.New("restore range cannot exceed 3660 days")
+		}
+	}
+
+	storageRoot, err := filepath.Abs(storageDataPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve VictoriaLogs storage path: %w", err)
+	}
+	if err := os.MkdirAll(storageRoot, 0o750); err != nil {
+		return nil, fmt.Errorf("create VictoriaLogs storage path: %w", err)
+	}
+	partitionsPath := filepath.Join(storageRoot, "partitions")
+	if info, err := os.Lstat(partitionsPath); err == nil {
+		if !info.IsDir() {
+			return nil, errors.New("VictoriaLogs partitions path exists and is not a directory")
+		}
+		entries, err := os.ReadDir(partitionsPath)
+		if err != nil {
+			return nil, fmt.Errorf("inspect VictoriaLogs partitions path: %w", err)
+		}
+		if len(entries) != 0 {
+			return nil, errors.New("VictoriaLogs partitions path must be empty; refusing to overwrite existing data")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect VictoriaLogs partitions path: %w", err)
+	}
+
+	stageRoot, err := os.MkdirTemp(storageRoot, ".logvault-restore-*")
+	if err != nil {
+		return nil, fmt.Errorf("create restore staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageRoot)
+	downloadsPath := filepath.Join(stageRoot, "downloads")
+	stagedPartitionsPath := filepath.Join(stageRoot, "partitions")
+	if err := os.MkdirAll(stagedPartitionsPath, 0o700); err != nil {
+		return nil, fmt.Errorf("create staged partitions directory: %w", err)
+	}
+
+	manifests := make([]Manifest, 0, len(dates))
+	for _, date := range dates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dateText := date.Format("20060102")
+		partitionID := partitionIdentity(region, clusterName, storageID, dateText)
+		destination := filepath.Join(downloadsPath, dateText)
+		manifest, err := DownloadCommittedArchive(ctx, states, objects, partitionID, destination)
+		if err != nil {
+			return nil, fmt.Errorf("restore partition %s: %w", partitionID, err)
+		}
+		snapshotPath := filepath.Join(destination, "snapshot-0000")
+		if info, err := os.Stat(snapshotPath); err != nil {
+			return nil, fmt.Errorf("partition %s has no snapshot-0000 directory: %w", partitionID, err)
+		} else if !info.IsDir() {
+			return nil, fmt.Errorf("partition %s snapshot-0000 is not a directory", partitionID)
+		}
+		stagedPartitionPath := filepath.Join(stagedPartitionsPath, dateText)
+		if err := os.Rename(snapshotPath, stagedPartitionPath); err != nil {
+			return nil, fmt.Errorf("stage VictoriaLogs partition %s: %w", partitionID, err)
+		}
+		manifests = append(manifests, manifest)
+	}
+
+	if info, err := os.Lstat(partitionsPath); err == nil {
+		if !info.IsDir() {
+			return nil, errors.New("VictoriaLogs partitions path changed and is not a directory")
+		}
+		entries, err := os.ReadDir(partitionsPath)
+		if err != nil {
+			return nil, fmt.Errorf("recheck VictoriaLogs partitions path: %w", err)
+		}
+		if len(entries) != 0 {
+			return nil, errors.New("VictoriaLogs partitions path changed during restore; refusing to overwrite existing data")
+		}
+		if err := os.Remove(partitionsPath); err != nil {
+			return nil, fmt.Errorf("remove empty VictoriaLogs partitions directory: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("recheck VictoriaLogs partitions path: %w", err)
+	}
+	if err := os.Rename(stagedPartitionsPath, partitionsPath); err != nil {
+		return nil, fmt.Errorf("publish restored VictoriaLogs partitions: %w", err)
+	}
+	return manifests, nil
+}
+
 func loadManifestFileIndexes(ctx context.Context, objects ObjectStore, manifest *Manifest, attemptPrefix string) error {
 	if len(manifest.Files) != 0 || len(manifest.FileIndexes) == 0 || (manifest.FileLayoutVersion != 1 && manifest.FileLayoutVersion != 2) {
 		return errors.New("schema v3 manifest must reference file indexes and declare a valid file layout")

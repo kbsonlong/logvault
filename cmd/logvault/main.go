@@ -38,7 +38,7 @@ func newRootCommand(ctx context.Context, getenv func(string) string, lookupEnv f
 			}
 			return archivecmd.Run(ctx, args, getenv)
 		}),
-		newRawCommand("restore --partition <region>/YYYYMMDD --destination <new-directory>", "verify and download a committed archive", "Downloads only the authoritative committed generation, verifies object versions and checksums, and writes files to a new isolated directory. S3 settings are supplied through LOGVAULT_* or AWS_* environment variables.", func(cmd *cobra.Command, args []string) error {
+		newRawCommand("restore (--partition <partition-id> --destination <new-directory> | --region <region> --from-date <date> --to-date <date> --storage-data-path <path>)", "verify and restore committed archives", "Single-partition mode downloads and verifies a snapshot into a new directory. Date-range mode verifies every committed partition, then atomically publishes the restored partitions directory into an empty VictoriaLogs storage path. Keep VictoriaLogs stopped during restore. S3 settings are supplied through LOGVAULT_* or AWS_* environment variables.", func(cmd *cobra.Command, args []string) error {
 			if hasHelpArg(args) {
 				return cmd.Help()
 			}
