@@ -60,9 +60,6 @@ archive:
     enabled: false
     smallFilesBelowBytes: 1048576
     targetSizeBytes: 67108864
-  # Persist completed-file references in batches to reduce state CAS traffic.
-  # Multipart checkpoints remain persisted immediately for resumability.
-  statePersistEveryObjects: 100
   s3UploadBytesPerSecond: 0
   snapshotRoot: /storage
   victoriaLogsURL: http://127.0.0.1:9428

@@ -21,27 +21,25 @@ import (
 )
 
 type Config struct {
-	Region                   string
-	ClusterName              string
-	StorageID                string
-	SourceInstance           string
-	SnapshotRoot             string
-	RetentionDays            int
-	UploadPartSize           int64
-	MultipartThreshold       int64
-	StatePersistEveryObjects int
-	PackSmallFilesBelow      int64
-	PackTargetSize           int64
-	LocalReadBytesPerSecond  int64
-	Clock                    func() time.Time
+	Region                  string
+	ClusterName             string
+	StorageID               string
+	SourceInstance          string
+	SnapshotRoot            string
+	RetentionDays           int
+	UploadPartSize          int64
+	MultipartThreshold      int64
+	PackSmallFilesBelow     int64
+	PackTargetSize          int64
+	LocalReadBytesPerSecond int64
+	Clock                   func() time.Time
 }
 
 const (
-	minS3UploadPartSize             int64 = 5 << 20
-	maxS3UploadPartSize             int64 = 5 << 30
-	maxManifestIndexBytes           int   = 8 << 20
-	defaultMultipartThreshold       int64 = minS3UploadPartSize
-	defaultStatePersistEveryObjects       = 100
+	minS3UploadPartSize       int64 = 5 << 20
+	maxS3UploadPartSize       int64 = 5 << 30
+	maxManifestIndexBytes     int   = 8 << 20
+	defaultMultipartThreshold int64 = minS3UploadPartSize
 )
 
 type Service struct {
@@ -163,7 +161,6 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		ArchiveGeneration: archiveGeneration, FencingToken: state.FencingToken,
 		RetainUntil: retainUntil, Files: []FileEntry{}, CreatedAt: s.now(),
 	}
-	completedObjectsSincePersist := 0
 	var snapshotFiles []localFile
 	for snapshotIndex, snapshotPath := range snapshotPaths {
 		files, walkErr := s.snapshotFiles(ctx, snapshotPath)
@@ -196,14 +193,6 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 				VersionID: ref.VersionID, RetainUntil: ref.RetainUntil,
 			})
 			state.AttemptObjects = appendObjectRef(state.AttemptObjects, ref)
-			completedObjectsSincePersist++
-			if completedObjectsSincePersist >= s.statePersistEveryObjects() {
-				etag, err = s.persistState(ctx, &state, &etag)
-				if err != nil {
-					return State{}, fmt.Errorf("record completed attempt objects: %w", err)
-				}
-				completedObjectsSincePersist = 0
-			}
 		}
 		if err := s.uploadPacks(ctx, smallFiles, partitionDate, attemptID, retainUntil, &state, &etag, &manifest); err != nil {
 			return s.fail(ctx, state, etag, err)
@@ -219,20 +208,6 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 				VersionID: ref.VersionID, RetainUntil: ref.RetainUntil,
 			})
 			state.AttemptObjects = appendObjectRef(state.AttemptObjects, ref)
-			completedObjectsSincePersist++
-			if completedObjectsSincePersist >= s.statePersistEveryObjects() {
-				etag, err = s.persistState(ctx, &state, &etag)
-				if err != nil {
-					return State{}, fmt.Errorf("record completed attempt objects: %w", err)
-				}
-				completedObjectsSincePersist = 0
-			}
-		}
-	}
-	if completedObjectsSincePersist > 0 {
-		etag, err = s.persistState(ctx, &state, &etag)
-		if err != nil {
-			return State{}, fmt.Errorf("record completed attempt objects: %w", err)
 		}
 	}
 	sort.Slice(manifest.Files, func(i, j int) bool { return manifest.Files[i].Key < manifest.Files[j].Key })
@@ -736,10 +711,6 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 			return ObjectRef{}, fmt.Errorf("list multipart parts %s: %w", key, err)
 		}
 		checkpoint = listed
-		state.Uploads[checkpointKey] = checkpoint
-		if _, err := s.persistState(ctx, state, etag); err != nil {
-			return ObjectRef{}, fmt.Errorf("reconcile multipart part list: %w", err)
-		}
 	}
 
 	partCount := (size + checkpoint.PartSize - 1) / checkpoint.PartSize
@@ -776,10 +747,6 @@ func (s *Service) uploadMultipart(ctx context.Context, store ResumableObjectStor
 			checkpoint.Parts = append(checkpoint.Parts, uploaded)
 		}
 		sort.Slice(checkpoint.Parts, func(i, j int) bool { return checkpoint.Parts[i].Number < checkpoint.Parts[j].Number })
-		state.Uploads[checkpointKey] = checkpoint
-		if _, err := s.persistState(ctx, state, etag); err != nil {
-			return ObjectRef{}, fmt.Errorf("persist multipart part %d: %w", number, err)
-		}
 	}
 
 	ref, err := store.CompleteMultipart(ctx, checkpoint)
@@ -894,13 +861,6 @@ func (s *Service) multipartThreshold() int64 {
 		return s.Config.MultipartThreshold
 	}
 	return defaultMultipartThreshold
-}
-
-func (s *Service) statePersistEveryObjects() int {
-	if s.Config.StatePersistEveryObjects > 0 {
-		return s.Config.StatePersistEveryObjects
-	}
-	return defaultStatePersistEveryObjects
 }
 
 func (s *Service) putImmutable(ctx context.Context, key string, data []byte, retainUntil time.Time) (ObjectRef, error) {
@@ -1093,9 +1053,6 @@ func (s *Service) validate(date string) error {
 	}
 	if s.Config.MultipartThreshold != 0 && (s.Config.MultipartThreshold < minS3UploadPartSize || s.Config.MultipartThreshold > maxS3UploadPartSize) {
 		return fmt.Errorf("multipart threshold must be between %d and %d bytes", minS3UploadPartSize, maxS3UploadPartSize)
-	}
-	if s.Config.StatePersistEveryObjects < 0 {
-		return errors.New("state persist object batch must not be negative")
 	}
 	if s.Config.LocalReadBytesPerSecond < 0 {
 		return errors.New("local read rate must be zero (unlimited) or positive")

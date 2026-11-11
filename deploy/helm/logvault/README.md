@@ -137,7 +137,6 @@ Important values:
 | `archive.s3.archiveBucket` | Archive objects; Versioning is required, and Object Lock is controlled by `archive.s3.objectLockEnabled` |
 | `archive.s3.objectLockEnabled` | Send and verify S3 Object Lock retention; defaults to `false` |
 | `archive.multipartThresholdBytes` | Files smaller than this use one PutObject; default `5242880` (5 MiB) |
-| `archive.statePersistEveryObjects` | Batch size for completed object references in state CAS; default `100`; multipart checkpoints remain immediate |
 | `archive.s3.stateBucket` | Bucket for mutable scheduler/commit state; may match the archive bucket because state uses the `partition-state/` prefix |
 | `archive.s3.kmsKeyID` | Optional AWS SSE-KMS key ID; leave empty for MinIO |
 | `archive.s3.authMode` | `static` for Secret-backed credentials, or `oidc` for EKS IRSA/OIDC credentials from the ServiceAccount annotation |

@@ -160,23 +160,12 @@ func TestParseConfigOptionalValues(t *testing.T) {
 func TestParseConfigArchiveUploadPerformanceOptions(t *testing.T) {
 	env := testEnv()
 	env["LOGVAULT_ARCHIVE_MULTIPART_THRESHOLD_BYTES"] = "10485760"
-	env["LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS"] = "250"
 	cfg, err := parseWithEnv(env, "--partition=20240101")
 	if err != nil {
 		t.Fatalf("parse archive performance options: %v", err)
 	}
-	if cfg.multipartThreshold != 10485760 || cfg.statePersistEveryObjects != 250 {
-		t.Fatalf("unexpected archive performance options: threshold=%d batch=%d", cfg.multipartThreshold, cfg.statePersistEveryObjects)
-	}
-
-	for key, value := range map[string]string{
-		"LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS": "-1",
-	} {
-		values := testEnv()
-		values[key] = value
-		if _, err := parseWithEnv(values, "--partition=20240101"); err == nil {
-			t.Fatalf("parseConfig accepted invalid %s=%s", key, value)
-		}
+	if cfg.multipartThreshold != 10485760 {
+		t.Fatalf("unexpected archive performance options: threshold=%d", cfg.multipartThreshold)
 	}
 }
 

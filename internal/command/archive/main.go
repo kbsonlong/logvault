@@ -53,7 +53,6 @@ type config struct {
 	multipartThreshold        int64
 	packSmallFilesBelow       int64
 	packTargetSize            int64
-	statePersistEveryObjects  int
 	retentionDays             int
 	topology                  string
 	namespace                 string
@@ -129,7 +128,7 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 		Config: archive.Config{
 			Region: cfg.region, ClusterName: cfg.clusterName, StorageID: cfg.storageID, SourceInstance: cfg.source,
 			SnapshotRoot: cfg.snapshotRoot, RetentionDays: cfg.retentionDays,
-			MultipartThreshold: cfg.multipartThreshold, StatePersistEveryObjects: cfg.statePersistEveryObjects,
+			MultipartThreshold:  cfg.multipartThreshold,
 			PackSmallFilesBelow: cfg.packSmallFilesBelow, PackTargetSize: cfg.packTargetSize,
 			LocalReadBytesPerSecond: cfg.localReadRate,
 		},
@@ -383,12 +382,6 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 		cfg.packTargetSize, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || cfg.packTargetSize < 1 {
 			return config{}, errors.New("pack target size must be a positive integer")
-		}
-	}
-	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_STATE_PERSIST_EVERY_OBJECTS")); raw != "" {
-		cfg.statePersistEveryObjects, err = strconv.Atoi(raw)
-		if err != nil || cfg.statePersistEveryObjects < 0 {
-			return config{}, errors.New("state persist object batch must be a non-negative integer")
 		}
 	}
 	retentionRaw, err := get("LOGVAULT_RETENTION_DAYS")

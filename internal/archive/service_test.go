@@ -232,14 +232,13 @@ func TestArchiveUsesSinglePutForFilesBelowMultipartThreshold(t *testing.T) {
 	}
 }
 
-func TestArchiveBatchesCompletedObjectStatePersistence(t *testing.T) {
+func TestArchiveDoesNotPersistCompletedObjectReferences(t *testing.T) {
 	source := &testRemoteSnapshotSource{files: map[string][]byte{
 		"a.dat": []byte("a"), "b.dat": []byte("b"), "c.dat": []byte("c"),
 	}}
 	states := newTestStateStore()
 	service := testService("", source, states, newTestObjectStore())
 	service.Config.SnapshotRoot = ""
-	service.Config.StatePersistEveryObjects = 2
 
 	got, err := service.Archive(context.Background(), "20261019")
 	if err != nil {
@@ -248,19 +247,17 @@ func TestArchiveBatchesCompletedObjectStatePersistence(t *testing.T) {
 	if got.Status != StatusCommitted || len(got.AttemptObjects) != 3 {
 		t.Fatalf("archive state = %s with %d objects, want committed with 3 objects", got.Status, len(got.AttemptObjects))
 	}
-	var sawBatch, sawFinal bool
+	var sawAll bool
 	for _, n := range states.attemptObjectLengths {
-		switch n {
-		case 1:
-			t.Fatalf("completed object state was persisted one object at a time")
-		case 2:
-			sawBatch = true
-		case 3:
-			sawFinal = true
+		if n == 1 || n == 2 {
+			t.Fatalf("completed object references caused an intermediate state CAS: %v", states.attemptObjectLengths)
+		}
+		if n == 3 {
+			sawAll = true
 		}
 	}
-	if !sawBatch || !sawFinal {
-		t.Fatalf("state persistence lengths = %v, want a batch of 2 and final flush of 3", states.attemptObjectLengths)
+	if !sawAll {
+		t.Fatalf("state CAS snapshots = %v, want a later status CAS with all three in-memory refs", states.attemptObjectLengths)
 	}
 }
 
@@ -279,8 +276,8 @@ func TestArchiveResumesMultipartUploadFromRemoteSnapshotSource(t *testing.T) {
 		t.Fatalf("remote multipart interruption was not retained: state=%+v err=%v", first, err)
 	}
 	checkpoint := first.Uploads["snapshot-0000/partition.dat"]
-	if len(checkpoint.Parts) != 1 || source.opens < 3 {
-		t.Fatalf("first multipart progress/open count: checkpoint=%+v opens=%d", checkpoint, source.opens)
+	if len(checkpoint.Parts) != 0 || len(objects.parts[checkpoint.UploadID]) != 1 || source.opens < 3 {
+		t.Fatalf("first multipart S3 progress/open count: checkpoint=%+v remote-parts=%d opens=%d", checkpoint, len(objects.parts[checkpoint.UploadID]), source.opens)
 	}
 	persisted := states.states[first.PartitionID]
 	persisted.Status = StatusUploading
@@ -406,8 +403,8 @@ func TestArchiveResumesMultipartUploadAfterFailure(t *testing.T) {
 	for _, prior = range first.Uploads {
 		break
 	}
-	if len(prior.Parts) != 1 || prior.Parts[0].Number != 1 {
-		t.Fatalf("persisted multipart progress = %+v, want completed part 1", prior.Parts)
+	if len(prior.Parts) != 0 {
+		t.Fatalf("multipart parts were persisted in state = %+v; S3 ListParts should recover them", prior.Parts)
 	}
 	partOneUploads := objects.partUploads[prior.UploadID][1]
 	// A hard process death leaves the last persisted progress status in the
