@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,7 +96,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return Manifest{}, fmt.Errorf("decode manifest: %w", err)
 	}
-	if !manifest.Verified || manifest.SchemaVersion != 1 || manifest.PartitionID != state.PartitionID ||
+	if !manifest.Verified || (manifest.SchemaVersion != 1 && manifest.SchemaVersion != 2) || manifest.PartitionID != state.PartitionID ||
 		manifest.Region != state.Region || manifest.ClusterName != state.ClusterName || manifest.StorageID != state.StorageID || manifest.Partition != state.PartitionDate ||
 		manifest.AttemptID != state.Committed.AttemptID || manifest.ArchiveGeneration != state.CommittedGeneration ||
 		manifest.SourceInstance != state.Committed.SourceInstance || manifest.FencingToken != state.Committed.FencingToken ||
@@ -127,6 +129,16 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	}()
 
 	prefix := stateObjectPrefix(state) + "data/"
+	if manifest.SchemaVersion == 2 {
+		if err := restoreManifestV2(ctx, objects, manifest, stage, prefix); err != nil {
+			return Manifest{}, err
+		}
+		if err := os.Rename(stage, destination); err != nil {
+			return Manifest{}, fmt.Errorf("publish verified restore directory: %w", err)
+		}
+		published = true
+		return manifest, nil
+	}
 	seen := make(map[string]struct{}, len(manifest.Files))
 	for _, entry := range manifest.Files {
 		relative, err := restoreRelativePath(entry.Key, prefix)
@@ -186,6 +198,118 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	}
 	published = true
 	return manifest, nil
+}
+
+func restoreManifestV2(ctx context.Context, objects ObjectStore, manifest Manifest, stage, prefix string) error {
+	packs := make(map[string]PackEntry, len(manifest.Packs))
+	for _, pack := range manifest.Packs {
+		if pack.ID == "" || pack.Key == "" || pack.Size < 0 || !isSHA256(pack.SHA256) {
+			return errors.New("manifest contains an invalid pack reference")
+		}
+		if _, exists := packs[pack.ID]; exists {
+			return fmt.Errorf("manifest contains duplicate pack ID %q", pack.ID)
+		}
+		packs[pack.ID] = pack
+	}
+	seen := make(map[string]struct{}, len(manifest.Files))
+	packData := make(map[string][]byte, len(packs))
+	for _, entry := range manifest.Files {
+		if entry.Path == "" || entry.Size < 0 || !isSHA256(entry.SHA256) {
+			return errors.New("manifest contains an invalid v2 file entry")
+		}
+		path, err := restoreRelativePath(prefix+entry.Path, prefix)
+		if err != nil {
+			return err
+		}
+		if _, exists := seen[path]; exists {
+			return fmt.Errorf("manifest contains duplicate restore path %q", path)
+		}
+		seen[path] = struct{}{}
+		var content io.Reader
+		switch entry.Storage {
+		case "raw":
+			if entry.Key == "" || entry.PackID != "" || entry.Length != 0 || entry.Offset != 0 || (objectLockRequired(objects) && entry.VersionID == "") {
+				return fmt.Errorf("raw manifest entry %q has invalid object reference", path)
+			}
+			body, actual, err := objects.Get(ctx, entry.Key, entry.VersionID)
+			if err != nil {
+				return fmt.Errorf("read raw object %q: %w", entry.Key, err)
+			}
+			if actual.Key != entry.Key || actual.VersionID != entry.VersionID || actual.Size != entry.Size {
+				_ = body.Close()
+				return fmt.Errorf("raw object metadata mismatch for %q", path)
+			}
+			if objectLockRequired(objects) {
+				if err := requireRetention(actual.RetainUntil, entry.RetainUntil, "raw object "+entry.Key); err != nil {
+					_ = body.Close()
+					return err
+				}
+			}
+			data, err := io.ReadAll(io.LimitReader(body, entry.Size+1))
+			closeErr := body.Close()
+			if err != nil || closeErr != nil || int64(len(data)) != entry.Size || sha256Hex(data) != entry.SHA256 {
+				return fmt.Errorf("raw object failed size or SHA-256 verification: %q", path)
+			}
+			content = bytes.NewReader(data)
+		case "pack":
+			pack, exists := packs[entry.PackID]
+			if !exists || entry.Key != "" || entry.Offset < 0 || entry.Length != entry.Size || entry.Offset > pack.Size || entry.Length > pack.Size-entry.Offset || entry.Offset > math.MaxInt64-entry.Length {
+				return fmt.Errorf("packed file %q has invalid pack reference or byte range", path)
+			}
+			data, loaded := packData[entry.PackID]
+			if !loaded {
+				ref := ObjectRef{Bucket: "", Key: pack.Key, VersionID: pack.VersionID, Size: pack.Size, SHA256: pack.SHA256, RetainUntil: pack.RetainUntil}
+				body, actual, err := objects.Get(ctx, ref.Key, ref.VersionID)
+				if err != nil {
+					return fmt.Errorf("read pack %q: %w", pack.ID, err)
+				}
+				if actual.Key != pack.Key || actual.VersionID != pack.VersionID || actual.Size != pack.Size {
+					_ = body.Close()
+					return fmt.Errorf("pack metadata mismatch for %q", pack.ID)
+				}
+				if objectLockRequired(objects) {
+					if err := requireRetention(actual.RetainUntil, pack.RetainUntil, "pack "+pack.ID); err != nil {
+						_ = body.Close()
+						return err
+					}
+				}
+				data, err = io.ReadAll(io.LimitReader(body, pack.Size+1))
+				closeErr := body.Close()
+				if err != nil || closeErr != nil || int64(len(data)) != pack.Size || sha256Hex(data) != pack.SHA256 {
+					return fmt.Errorf("pack failed size or SHA-256 verification: %q", pack.ID)
+				}
+				packData[entry.PackID] = data
+			}
+			content = bytes.NewReader(data[entry.Offset : entry.Offset+entry.Length])
+		default:
+			return fmt.Errorf("file %q has unsupported storage type %q", path, entry.Storage)
+		}
+		if err := writeRestoredFile(stage, path, content, entry.Size, entry.SHA256); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeRestoredFile(stage, relative string, content io.Reader, size int64, expectedSHA256 string) error {
+	path := filepath.Join(stage, filepath.FromSlash(relative))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create restore path for %q: %w", relative, err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create restored file for %q: %w", relative, err)
+	}
+	hash := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(file, hash), content)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil {
+		return errors.Join(copyErr, closeErr)
+	}
+	if written != size || hex.EncodeToString(hash.Sum(nil)) != expectedSHA256 {
+		return fmt.Errorf("restored file failed size or SHA-256 verification: %q", relative)
+	}
+	return nil
 }
 
 func readExactObject(ctx context.Context, objects ObjectStore, expected ObjectRef, maxBytes int64) ([]byte, ObjectRef, error) {

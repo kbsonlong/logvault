@@ -30,6 +30,8 @@ type Config struct {
 	UploadPartSize           int64
 	MultipartThreshold       int64
 	StatePersistEveryObjects int
+	PackSmallFilesBelow      int64
+	PackTargetSize           int64
 	LocalReadBytesPerSecond  int64
 	Clock                    func() time.Time
 }
@@ -161,14 +163,53 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		RetainUntil: retainUntil, Files: []FileEntry{}, CreatedAt: s.now(),
 	}
 	completedObjectsSincePersist := 0
+	var snapshotFiles []localFile
 	for snapshotIndex, snapshotPath := range snapshotPaths {
 		files, walkErr := s.snapshotFiles(ctx, snapshotPath)
 		if walkErr != nil {
 			return s.fail(ctx, state, etag, walkErr)
 		}
 		for _, file := range files {
-			fileKey := fmt.Sprintf("snapshot-%04d/%s", snapshotIndex, file.key)
-			ref, putErr := s.uploadFile(ctx, partitionDate, attemptID, retainUntil, fileKey, file, &state, &etag)
+			file.archivePath = fmt.Sprintf("snapshot-%04d/%s", snapshotIndex, file.key)
+			snapshotFiles = append(snapshotFiles, file)
+		}
+	}
+	packThreshold := s.Config.PackSmallFilesBelow
+	if packThreshold > 0 {
+		manifest.SchemaVersion = 2
+		var rawFiles, smallFiles []localFile
+		for _, file := range snapshotFiles {
+			if file.size < packThreshold {
+				smallFiles = append(smallFiles, file)
+			} else {
+				rawFiles = append(rawFiles, file)
+			}
+		}
+		for _, file := range rawFiles {
+			ref, putErr := s.uploadFile(ctx, partitionDate, attemptID, retainUntil, file.archivePath, file, &state, &etag)
+			if putErr != nil {
+				return s.fail(ctx, state, etag, putErr)
+			}
+			manifest.Files = append(manifest.Files, FileEntry{
+				Key: ref.Key, Path: file.archivePath, Storage: "raw", Size: ref.Size, SHA256: ref.SHA256,
+				VersionID: ref.VersionID, RetainUntil: ref.RetainUntil,
+			})
+			state.AttemptObjects = appendObjectRef(state.AttemptObjects, ref)
+			completedObjectsSincePersist++
+			if completedObjectsSincePersist >= s.statePersistEveryObjects() {
+				etag, err = s.persistState(ctx, &state, &etag)
+				if err != nil {
+					return State{}, fmt.Errorf("record completed attempt objects: %w", err)
+				}
+				completedObjectsSincePersist = 0
+			}
+		}
+		if err := s.uploadPacks(ctx, smallFiles, partitionDate, attemptID, retainUntil, &state, &etag, &manifest); err != nil {
+			return s.fail(ctx, state, etag, err)
+		}
+	} else {
+		for _, file := range snapshotFiles {
+			ref, putErr := s.uploadFile(ctx, partitionDate, attemptID, retainUntil, file.archivePath, file, &state, &etag)
 			if putErr != nil {
 				return s.fail(ctx, state, etag, putErr)
 			}
@@ -240,6 +281,70 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		return committed, err
 	}
 	return s.cleanupSnapshots(ctx, committed)
+}
+
+func (s *Service) uploadPacks(ctx context.Context, files []localFile, partitionDate, attemptID string, retainUntil time.Time, state *State, etag *string, manifest *Manifest) error {
+	if len(files) == 0 {
+		return nil
+	}
+	target := s.Config.PackTargetSize
+	if target <= 0 {
+		target = 64 << 20
+	}
+	tempRoot := os.TempDir()
+	if s.Config.SnapshotRoot != "" {
+		tempRoot = s.Config.SnapshotRoot
+	}
+	tempDir, err := os.MkdirTemp(tempRoot, ".logvault-pack-*")
+	if err != nil {
+		return fmt.Errorf("create pack temporary directory: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+	var group []localFile
+	var groupBytes int64
+	packIndex := 0
+	flush := func() error {
+		if len(group) == 0 {
+			return nil
+		}
+		id := fmt.Sprintf("pack-%06d", packIndex)
+		filename := filepath.Join(tempDir, id+".tar")
+		sources := make([]packSource, 0, len(group))
+		for _, item := range group {
+			item := item
+			sources = append(sources, packSource{path: item.archivePath, size: item.size, open: func() (io.ReadCloser, error) {
+				return s.openSnapshotFile(ctx, item)
+			}})
+		}
+		packed, err := writeTarPack(filename, sources)
+		if err != nil {
+			return err
+		}
+		packFile := localFile{path: filename, key: "packs/" + id + ".tar", size: packed.size}
+		ref, err := s.uploadFile(ctx, partitionDate, attemptID, retainUntil, packFile.key, packFile, state, etag)
+		if err != nil {
+			return fmt.Errorf("upload pack %s: %w", id, err)
+		}
+		manifest.Packs = append(manifest.Packs, PackEntry{ID: id, Key: ref.Key, VersionID: ref.VersionID, Size: ref.Size, SHA256: packed.sha256, RetainUntil: ref.RetainUntil})
+		for _, entry := range packed.files {
+			manifest.Files = append(manifest.Files, FileEntry{Path: entry.path, Storage: "pack", PackID: id, Offset: entry.offset, Length: entry.length, Size: entry.size, SHA256: entry.sha256})
+		}
+		state.AttemptObjects = appendObjectRef(state.AttemptObjects, ref)
+		packIndex++
+		group = nil
+		groupBytes = 0
+		return nil
+	}
+	for _, file := range files {
+		if len(group) > 0 && groupBytes+file.size > target {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		group = append(group, file)
+		groupBytes += file.size
+	}
+	return flush()
 }
 
 func (s *Service) recoverCommit(ctx context.Context, state State, etag string) (State, error) {
@@ -329,11 +434,12 @@ func (s *Service) cleanupSnapshots(ctx context.Context, state State) (State, err
 }
 
 type localFile struct {
-	path       string
-	snapshotID string
-	key        string
-	size       int64
-	remote     bool
+	path        string
+	snapshotID  string
+	key         string
+	archivePath string
+	size        int64
+	remote      bool
 }
 
 func (s *Service) snapshotFiles(ctx context.Context, snapshotPath string) ([]localFile, error) {

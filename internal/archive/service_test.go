@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -132,6 +133,47 @@ func TestArchiveReadsRemoteSnapshotFilesWithoutLocalRoot(t *testing.T) {
 	}
 	if !bytes.Equal(dataObject, content) {
 		t.Fatalf("archived remote data = %q, want %q", dataObject, content)
+	}
+}
+
+func TestArchivePacksSmallFilesAndRestoresByManifestRanges(t *testing.T) {
+	root := t.TempDir()
+	source := &testSnapshotSource{root: root, content: []byte("small pack payload")}
+	states := newTestStateStore()
+	objects := newTestObjectStore()
+	service := testService(root, source, states, objects)
+	service.Config.PackSmallFilesBelow = 1 << 20
+	service.Config.PackTargetSize = 1 << 20
+	state, err := service.Archive(context.Background(), "20261019")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := objects.Get(context.Background(), state.Committed.Manifest.Key, state.Committed.Manifest.VersionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := io.ReadAll(body)
+	_ = body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.SchemaVersion != 2 || len(manifest.Packs) != 1 || len(manifest.Files) != 1 || manifest.Files[0].Storage != "pack" {
+		t.Fatalf("unexpected packed manifest: %+v", manifest)
+	}
+	destination := filepath.Join(t.TempDir(), "restored")
+	if _, err := DownloadCommittedArchive(context.Background(), states, objects, state.PartitionID, destination); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(destination, filepath.FromSlash(manifest.Files[0].Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, source.content) {
+		t.Fatalf("restored payload = %q, want %q", got, source.content)
 	}
 }
 
