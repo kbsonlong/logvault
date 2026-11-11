@@ -77,7 +77,7 @@ func writeTarPack(filename string, sources []packSource) (result packResult, err
 			return result, fmt.Errorf("duplicate tar pack path %q", clean)
 		}
 		seen[clean] = struct{}{}
-		header := &tar.Header{Name: clean, Mode: 0o600, Size: source.size, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0).UTC(), Format: tar.FormatUSTAR}
+		header := &tar.Header{Name: clean, Mode: 0o600, Size: source.size, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0).UTC(), Format: tar.FormatPAX}
 		if err := tw.WriteHeader(header); err != nil {
 			return result, fmt.Errorf("write tar header for %q: %w", clean, err)
 		}

@@ -7,15 +7,18 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
+	"strings"
 	"testing"
 )
 
 func TestWriteTarPackReturnsVerifiableFileRanges(t *testing.T) {
-	contents := map[string][]byte{"a/one.bin": []byte("one"), "b/two.bin": []byte("second file")}
+	longPath := "nested/" + strings.Repeat("x", 180)
+	contents := map[string][]byte{"a/one.bin": []byte("one"), "b/two.bin": []byte("second file"), longPath: []byte("long path payload")}
 	filename := t.TempDir() + "/pack.tar"
 	result, err := writeTarPack(filename, []packSource{
 		{path: "a/one.bin", size: int64(len(contents["a/one.bin"])), open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(contents["a/one.bin"])), nil }},
 		{path: "b/two.bin", size: int64(len(contents["b/two.bin"])), open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(contents["b/two.bin"])), nil }},
+		{path: longPath, size: int64(len(contents[longPath])), open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(contents[longPath])), nil }},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +44,7 @@ func TestWriteTarPackReturnsVerifiableFileRanges(t *testing.T) {
 		}
 	}
 	tr := tar.NewReader(bytes.NewReader(data))
-	for _, path := range []string{"a/one.bin", "b/two.bin"} {
+	for _, path := range []string{"a/one.bin", "b/two.bin", longPath} {
 		h, err := tr.Next()
 		if err != nil || h.Name != path {
 			t.Fatalf("tar entry = %v, %v; want %q", h, err, path)
