@@ -12,11 +12,13 @@
         "s3:AbortMultipartUpload",
         "s3:ListMultipartUploadParts"
       ],
-      "Resource": [
-        "arn:aws:s3:::sl-pci-logs-us/*",
-        "arn:aws:s3:::<S3_BUCKET_NAME>/*",
-        "arn:aws:s3:::sl-pci-logs-hk/*"
-      ]
+      "Resource": ["arn:aws:s3:::${ARCHIVE_BUCKET}/*"]
+    },
+    {
+      "Sid": "ReadAndUpdatePartitionState",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": ["arn:aws:s3:::${STATE_BUCKET}/*"]
     }
   ]
 }

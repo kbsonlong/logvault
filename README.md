@@ -18,6 +18,8 @@
 
 从 AWS OIDC/IAM、S3 配置、日常归档检查到日期范围恢复的操作步骤见[LogVault 用户手册](docs/user-guide.md)。
 
+EKS 上通过 AWS CLI 和 eksctl 创建 IRSA、限定 bucket 的 S3 policy 与归档 role 的步骤见[IRSA 最小权限配置](docs/logvault-archive-irsa-setup.md)。
+
 `internal/archive` 提供归档状态机、清单、提交修复和 UTC N-1 调度器；`internal/s3store` 提供可选 Object Lock 的对象写入、状态 CAS、可恢复 multipart 和限速；`internal/vlogs` 封装 VictoriaLogs 快照 API；`internal/kubelease` 提供 Archive leader Lease 和按分区互斥 Lease。`archive --schedule` 内的选主与调度接入代码已实现，完整 Kubernetes/IAM 部署仍需按目标集群验收。RBAC 示例见 `deploy/archive-worker-rbac.yaml`。
 
 `logvault archive --partition YYYYMMDD` 保留为单次手动归档入口。生产中每个 VictoriaLogs Pod 内运行一个独立的 Archive 容器，执行 `logvault archive --schedule`；所有副本竞争同一个 Kubernetes leader Lease。只有本地 VictoriaLogs `/metrics` 健康且获得 Lease 的 archive 进程，才归档 UTC 日期 N-1。常规调度只处理前一天且确实存在的分区；显式配置 `LOGVAULT_ARCHIVE_START_DATE` 才会从指定日期补扫已有分区。对失败分区退避重试。Standby 不运行调度或归档；Lease 丢失或本地 VictoriaLogs 不健康时，leader 取消当前任务并释放 Lease。Archive 容器挂载本地快照 PVC，并通过工作负载身份获得 S3、状态 Bucket 和 Kubernetes Lease 权限。单独的 Archive Controller Deployment 不再需要。

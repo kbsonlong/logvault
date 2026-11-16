@@ -22,11 +22,13 @@ LogVault 使用 EKS IRSA/OIDC。它不需要 Pod Identity Association，也不�
 
 ### 2.1 确认 OIDC provider
 
-先在有权限的 AWS CLI profile 下获取账号 ID。这个命令只读取当前 CLI 身份，不访问 EKS API：
+先在有权限的 AWS CLI profile 下获取账号 ID，并设置集群名和区域：
 
 ```sh
 export AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 export ARCHIVE_ROLE_NAME="<archive-role-name>"
+export EKS_CLUSTER_NAME=pci-eks-hk-36
+export AWS_REGION=ap-east-1
 ```
 
 确认该身份属于 IAM role 所在账号。由有集群管理权限的管理员在 EKS Console 查看 `pci-eks-hk-36` 的 OIDC issuer URL，并在 IAM Console 的 **Identity providers** 中确认对应 provider 已存在。Issuer 通常类似：
@@ -39,7 +41,13 @@ IAM provider ARN 和信任策略的 condition key 使用去掉 `https://` 的 is
 
 ### 2.2 创建或调整 IAM role 信任策略
 
-将以下占位符替换为该集群在 IAM 中的实际 OIDC provider ID。`aud` 和 `sub` 必须精确匹配：
+从集群读取完整 OIDC issuer。后续 `OIDC_PROVIDER` 使用去掉 `https://` 的 issuer host 和 path；不要只填最后一段 provider ID。`aud` 和 `sub` 必须精确匹配：
+
+```sh
+export OIDC_ISSUER="$(aws eks describe-cluster --name "$EKS_CLUSTER_NAME" \
+  --region "$AWS_REGION" --query 'cluster.identity.oidc.issuer' --output text)"
+export OIDC_PROVIDER="${OIDC_ISSUER#https://}"
+```
 
 ```json
 {
@@ -49,13 +57,13 @@ IAM provider ARN 和信任策略的 condition key 使用去掉 `https://` 的 is
       "Sid": "AllowLogVaultArchiveServiceAccount",
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/oidc.eks.ap-east-1.amazonaws.com/id/${OIDC_PROVIDER_ID}"
+        "Federated": "arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/${OIDC_PROVIDER}"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "oidc.eks.ap-east-1.amazonaws.com/id/<OIDC_PROVIDER_ID>:aud": "sts.amazonaws.com",
-          "oidc.eks.ap-east-1.amazonaws.com/id/<OIDC_PROVIDER_ID>:sub": "system:serviceaccount:kubesphere-logging-system:victorialogs-archiver"
+          "${OIDC_PROVIDER}:aud": "sts.amazonaws.com",
+          "${OIDC_PROVIDER}:sub": "system:serviceaccount:kubesphere-logging-system:victorialogs-archiver"
         }
       }
     }
@@ -63,11 +71,12 @@ IAM provider ARN 和信任策略的 condition key 使用去掉 `https://` 的 is
 }
 ```
 
-将 JSON 保存为模板后，用当前 AWS CLI 身份渲染账号和 provider ID，再把渲染结果粘贴到 IAM Console 或作为 trust policy 文件使用：
+将 JSON 保存为模板后，用当前 AWS CLI 身份渲染账号和完整 OIDC issuer，再把渲染结果粘贴到 IAM Console 或作为 trust policy 文件使用。变量列表要用单引号，避免 shell 先展开变量：
+
+从 LogVault 仓库根目录执行下面命令；`docs/logvault-archive-trust-policy.json` 是仓库内的输入模板，`>` 会自动创建 `/tmp` 下的输出文件。如果命令在没有仓库的服务器上运行，先把模板复制到该服务器，或把输入路径替换成已有模板（例如 `2.json`）。
 
 ```sh
-export OIDC_PROVIDER_ID="<provider-id-from-eks-console>"
-envsubst '${AWS_ACCOUNT_ID} ${OIDC_PROVIDER_ID}' \
+envsubst '${AWS_ACCOUNT_ID} ${OIDC_PROVIDER}' \
   < docs/logvault-archive-trust-policy.json \
   > /tmp/logvault-archive-trust-policy.json
 ```
@@ -78,9 +87,9 @@ envsubst '${AWS_ACCOUNT_ID} ${OIDC_PROVIDER_ID}' \
 
 ### 2.3 附加最小 S3 permissions policy
 
-默认策略见 [S3 permissions policy](logvault-archive-s3-permissions.json)。它仅对对象 ARN 授予 `s3:GetObject`、`s3:GetObjectVersion`、`s3:PutObject`、`s3:DeleteObject`、`s3:AbortMultipartUpload` 和 `s3:ListMultipartUploadParts`。当前 Archive/Restore 实现通过状态记录中的对象 Key 和 multipart Upload ID 工作，不需要列举整个 bucket 或列举所有 multipart uploads。
+默认策略模板见 [S3 permissions policy](logvault-archive-s3-permissions.json)。将 `${ARCHIVE_BUCKET}` 和 `${STATE_BUCKET}` 渲染为实际 bucket 名后，它只给 Archive 对象授予 `s3:GetObject`、`s3:GetObjectVersion`、`s3:PutObject`、`s3:DeleteObject`、`s3:AbortMultipartUpload` 和 `s3:ListMultipartUploadParts`；State 对象只授予 `s3:GetObject`、`s3:PutObject`。当前 Archive/Restore 实现通过状态记录中的对象 Key 和 multipart Upload ID 工作，不需要列举整个 bucket 或列举所有 multipart uploads。
 
-示例策略列出了 `sl-pci-logs-us`、`<S3_BUCKET_NAME>`、`sl-pci-logs-hk` 三个 bucket。**每个 role 应只保留它实际需要的 bucket ARN**；香港集群若只访问 `sl-pci-logs-hk`，就从资源列表中删除 US/SG ARN。Archive 和 State 可以共用 bucket，也可以分别配置不同 bucket。Multipart 上传和恢复检查点需要 `s3:AbortMultipartUpload` 与 `s3:ListMultipartUploadParts`，见 [AWS S3 multipart 权限说明](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)。
+**每个 role 应只配置它实际需要的 bucket ARN**。Archive 和 State 可以共用 bucket，也可以分别配置不同 bucket。Multipart 上传和恢复检查点需要 `s3:AbortMultipartUpload` 与 `s3:ListMultipartUploadParts`，见 [AWS S3 multipart 权限说明](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)。
 
 该 Archive role 不需要 `s3:ListBucket`。运行独立的只读审计脚本时，审计身份需要另行授予目标 bucket 的 `s3:ListBucket` 和对象的 `s3:GetObject`；不要因此把 bucket 列举权限加回到 Archive role。
 
@@ -91,6 +100,12 @@ bucket 必须开启 Versioning，LogVault 用对象版本信息恢复并校验�
 默认使用 `archive.s3.objectLockEnabled: false`：不要求 bucket 开启 Object Lock，也不需要 `s3:PutObjectRetention` 或 `s3:GetObjectRetention`。若显式启用 Object Lock，才将这两个 action 加到**归档对象 ARN**的策略中；bucket 不应设置会套用到 `partition-state/` 的默认保留期，因为状态对象需要更新。S3 Object Lock 的保留权限说明见 [AWS S3 Object Lock 文档](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)。
 
 如果使用 SSE-KMS customer-managed key，除了 S3 权限外，还要在 IAM policy 和 KMS key policy 中授权 `kms:GenerateDataKey` 与 `kms:Decrypt`，并把 key ARN 配到 `archive.s3.kmsKeyID`。[AWS SSE-KMS 权限说明](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html)
+
+#### 用 AWS CLI 创建权限策略和 IRSA role
+
+需要命令行创建时，仓库提供了完整的 [AWS CLI + eksctl 最小权限步骤](logvault-archive-irsa-setup.md)：`eksctl utils associate-iam-oidc-provider` 只负责集群 OIDC provider，AWS CLI 创建限定到目标 bucket 对象 ARN 的 S3 policy、创建限制到指定 namespace/ServiceAccount 的 role trust，再把 S3 policy 附加到 role。把示例里的集群、namespace、ServiceAccount 和 bucket 名替换成实际值。
+
+这里区分两类权限：Archive role 的运行时权限只有 S3 对象操作；执行创建的管理员身份需要 IAM 创建/附加策略和 role 的权限，首次创建 OIDC provider 时还需要对应 IAM OIDC provider 权限。应用部署人只需 Helm/Kubernetes 部署权限。IRSA 不需要 `iam:PassRole`、`eks:CreatePodIdentityAssociation`，也不需要给 Archive role 授予 `s3:ListBucket`。
 
 ### 2.4 ServiceAccount 注解与部署权限边界
 
