@@ -42,6 +42,7 @@ const (
 // state store; a Lease alone is not a commit fence.
 type State struct {
 	SchemaVersion        int                            `json:"schema_version"`
+	EncryptionKeyID      string                         `json:"encryption_key_id,omitempty"`
 	PartitionID          string                         `json:"partition_id"`
 	Region               string                         `json:"region"`
 	ClusterName          string                         `json:"cluster_name,omitempty"`
@@ -165,6 +166,7 @@ type FileIndexRef struct {
 }
 
 type Manifest struct {
+	Encryption        string         `json:"encryption,omitempty"`
 	SchemaVersion     int            `json:"schema_version"`
 	Project           string         `json:"project"`
 	Region            string         `json:"region"`

@@ -45,6 +45,26 @@ spec:
       serviceAccountName: {{ default (printf "%s-archive" (include "logvault.fullname" .)) .Values.archive.serviceAccountName }}
       {{- end }}
       automountServiceAccountToken: {{ .Values.archive.enabled }}
+      {{- if and .Values.archive.enabled .Values.archive.encryption.enabled }}
+      volumes:
+        - name: archive-encryption-key
+          secret:
+            secretName: {{ required "archive.encryption.secretName is required when encryption is enabled" .Values.archive.encryption.secretName | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.archive.encryption.keyFile | quote }}
+                path: {{ .Values.archive.encryption.keyFile | quote }}
+      {{- end }}
+      {{- if .Values.victoriaLogs.podAntiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/instance: {{ .Release.Name }}
+                  app.kubernetes.io/component: victoria-logs
+              topologyKey: {{ .Values.victoriaLogs.podAntiAffinity.topologyKey | quote }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -144,6 +164,10 @@ spec:
               {{- else }}
               value: {{ printf "%s-victoria-logs" (include "logvault.fullname" .) | quote }}
               {{- end }}
+            {{- if .Values.archive.encryption.enabled }}
+            - name: LOGVAULT_ENCRYPTION_KEY_FILE
+              value: {{ printf "%s/%s" .Values.archive.encryption.mountPath .Values.archive.encryption.keyFile | quote }}
+            {{- end }}
             {{- if eq .Values.archive.s3.authMode "static" }}
             - name: LOGVAULT_S3_ACCESS_KEY
               valueFrom:
@@ -166,6 +190,11 @@ spec:
           volumeMounts:
             - name: storage
               mountPath: {{ .Values.archive.snapshotRoot | quote }}
+            {{- if .Values.archive.encryption.enabled }}
+            - name: archive-encryption-key
+              mountPath: {{ .Values.archive.encryption.mountPath | quote }}
+              readOnly: true
+            {{- end }}
         {{- end }}
   volumeClaimTemplates:
     - metadata:

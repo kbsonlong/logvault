@@ -24,6 +24,7 @@ import (
 )
 
 type config struct {
+	encryptionKey             []byte
 	partitionDate             string
 	schedule                  bool
 	startDate                 string
@@ -126,7 +127,8 @@ func runWithContext(ctx context.Context, args []string, getenv func(string) stri
 	}
 	service := archive.Service{
 		Config: archive.Config{
-			Region: cfg.region, ClusterName: cfg.clusterName, StorageID: cfg.storageID, SourceInstance: cfg.source,
+			EncryptionKey: cfg.encryptionKey,
+			Region:        cfg.region, ClusterName: cfg.clusterName, StorageID: cfg.storageID, SourceInstance: cfg.source,
 			SnapshotRoot: cfg.snapshotRoot, RetentionDays: cfg.retentionDays,
 			MultipartThreshold:  cfg.multipartThreshold,
 			PackSmallFilesBelow: cfg.packSmallFilesBelow, PackTargetSize: cfg.packTargetSize,
@@ -260,6 +262,10 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	}
 	var cfg config
 	var err error
+	cfg.encryptionKey, err = archive.LoadEncryptionKey(strings.TrimSpace(getenv("LOGVAULT_ENCRYPTION_KEY_FILE")))
+	if err != nil {
+		return config{}, err
+	}
 	cfg.retryAttempts, cfg.retryBase, cfg.retryMax = 3, time.Second, time.Minute
 	if raw := strings.TrimSpace(getenv("LOGVAULT_ARCHIVE_RETRY_ATTEMPTS")); raw != "" {
 		cfg.retryAttempts, err = strconv.Atoi(raw)

@@ -32,7 +32,7 @@ type commitMarker struct {
 // DownloadCommittedArchive verifies the authoritative commit, manifest, and
 // exact data object versions, then writes the verified snapshot into a new
 // destination directory. It does not modify VictoriaLogs storage.
-func DownloadCommittedArchive(ctx context.Context, states StateStore, objects ObjectStore, partitionID, destination string) (Manifest, error) {
+func DownloadCommittedArchive(ctx context.Context, states StateStore, objects ObjectStore, partitionID, destination string, keys ...[]byte) (Manifest, error) {
 	if states == nil || objects == nil {
 		return Manifest{}, errors.New("archive state and object stores are required")
 	}
@@ -108,6 +108,17 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 		return Manifest{}, errors.New("manifest identity, generation, or file count does not match committed state")
 	}
 
+	var key []byte
+	if len(keys) > 0 {
+		key = keys[0]
+	}
+	if manifest.Encryption != "" && manifest.Encryption != encryptionFormat {
+		return Manifest{}, errors.New("unsupported archive encryption format")
+	}
+	if manifest.Encryption != "" && len(key) != 32 {
+		return Manifest{}, errors.New("encrypted archive requires a 32-byte local key")
+	}
+
 	destination, err = filepath.Abs(destination)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("resolve restore destination: %w", err)
@@ -136,6 +147,11 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 	if manifest.SchemaVersion == 2 || (manifest.SchemaVersion == 3 && manifest.FileLayoutVersion == 2) {
 		if err := restoreManifestV2(ctx, objects, manifest, stage, prefix); err != nil {
 			return Manifest{}, err
+		}
+		if manifest.Encryption != "" {
+			if err := decryptStage(ctx, stage, stateObjectPrefix(state), manifest, key); err != nil {
+				return Manifest{}, err
+			}
 		}
 		if err := os.Rename(stage, destination); err != nil {
 			return Manifest{}, fmt.Errorf("publish verified restore directory: %w", err)
@@ -197,6 +213,11 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 		}
 	}
 
+	if manifest.Encryption != "" {
+		if err := decryptStage(ctx, stage, stateObjectPrefix(state), manifest, key); err != nil {
+			return Manifest{}, err
+		}
+	}
 	if err := os.Rename(stage, destination); err != nil {
 		return Manifest{}, fmt.Errorf("publish verified restore directory: %w", err)
 	}
@@ -208,7 +229,7 @@ func DownloadCommittedArchive(ctx context.Context, states StateStore, objects Ob
 // the inclusive date range, then publishes the complete partitions directory
 // into an otherwise empty VictoriaLogs storage path. The VictoriaLogs process
 // must not be running against storageDataPath during this operation.
-func RestoreCommittedDateRange(ctx context.Context, states StateStore, objects ObjectStore, region, clusterName, storageID, fromDate, toDate, storageDataPath string) ([]Manifest, error) {
+func RestoreCommittedDateRange(ctx context.Context, states StateStore, objects ObjectStore, region, clusterName, storageID, fromDate, toDate, storageDataPath string, keys ...[]byte) ([]Manifest, error) {
 	if states == nil || objects == nil {
 		return nil, errors.New("archive state and object stores are required")
 	}
@@ -286,7 +307,7 @@ func RestoreCommittedDateRange(ctx context.Context, states StateStore, objects O
 		dateText := date.Format("20060102")
 		partitionID := partitionIdentity(region, clusterName, storageID, dateText)
 		destination := filepath.Join(downloadsPath, dateText)
-		manifest, err := DownloadCommittedArchive(ctx, states, objects, partitionID, destination)
+		manifest, err := DownloadCommittedArchive(ctx, states, objects, partitionID, destination, keys...)
 		if err != nil {
 			return nil, fmt.Errorf("restore partition %s: %w", partitionID, err)
 		}

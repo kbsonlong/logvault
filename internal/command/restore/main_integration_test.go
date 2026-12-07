@@ -70,7 +70,7 @@ func TestMinIORestoreCommandDownloadsCommittedGeneration(t *testing.T) {
 		"LOGVAULT_STATE_BUCKET":     stateBucket,
 		"LOGVAULT_S3_ENDPOINT":      endpoint,
 		"LOGVAULT_S3_ACCESS_KEY":    accessKey,
-		"LOGVAULT_S3_SECRET_KEY":    secretKey,
+		"LOGVAULT_S3_SECRET_KEY":    secretKey, // gitleaks:allow: read from LOGVAULT_MINIO_SECRET_KEY for local integration MinIO
 		"LOGVAULT_S3_SESSION_TOKEN": "",
 	}
 	lookup := func(name string) (string, bool) {

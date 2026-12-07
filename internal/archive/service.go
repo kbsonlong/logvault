@@ -22,6 +22,7 @@ import (
 )
 
 type Config struct {
+	EncryptionKey           []byte
 	Region                  string
 	ClusterName             string
 	StorageID               string
@@ -162,6 +163,9 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		ArchiveGeneration: archiveGeneration, FencingToken: state.FencingToken,
 		RetainUntil: retainUntil, Files: []FileEntry{}, CreatedAt: s.now(),
 	}
+	if len(s.Config.EncryptionKey) != 0 {
+		manifest.Encryption = encryptionFormat
+	}
 	var snapshotFiles []localFile
 	for snapshotIndex, snapshotPath := range snapshotPaths {
 		files, walkErr := s.snapshotFiles(ctx, snapshotPath)
@@ -171,6 +175,26 @@ func (s *Service) Archive(ctx context.Context, partitionDate string) (State, err
 		for _, file := range files {
 			file.archivePath = fmt.Sprintf("snapshot-%04d/%s", snapshotIndex, file.key)
 			snapshotFiles = append(snapshotFiles, file)
+		}
+	}
+	if manifest.Encryption != "" {
+		tempDir, err := os.MkdirTemp("", "logvault-encrypted-*")
+		if err != nil {
+			return s.fail(ctx, state, etag, err)
+		}
+		defer os.RemoveAll(tempDir)
+		for i, file := range snapshotFiles {
+			input, err := s.openSnapshotFile(ctx, file)
+			if err != nil {
+				return s.fail(ctx, state, etag, err)
+			}
+			name := filepath.Join(tempDir, fmt.Sprintf("%08d", i))
+			size, encErr := encryptFile(ctx, input, name, s.Config.EncryptionKey, stateObjectPrefix(state)+file.archivePath, file.size)
+			closeErr := input.Close()
+			if encErr != nil || closeErr != nil {
+				return s.fail(ctx, state, etag, errors.Join(encErr, closeErr))
+			}
+			snapshotFiles[i].path, snapshotFiles[i].size, snapshotFiles[i].remote = name, size, false
 		}
 	}
 	packThreshold := s.Config.PackSmallFilesBelow
@@ -958,7 +982,12 @@ var ErrObjectAlreadyExists = errors.New("immutable archive object already exists
 
 func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, attemptID string, leaseToken int64, sourceInstance string) (State, string, string, error) {
 	state, etag, err := s.States.Load(ctx, partitionID)
+	keyID := encryptionKeyID(s.Config.EncryptionKey)
 	if err == nil {
+		if state.ActiveSourceInstance == sourceInstance && state.ActiveAttemptID != "" && state.EncryptionKeyID != keyID {
+			return State{}, "", "", errors.New("encryption key or mode changed during archive attempt")
+		}
+		state.EncryptionKeyID = keyID
 		// A process restart that resumes durable snapshot or multipart progress is
 		// the same logical archive attempt. The fencing token distinguishes the
 		// new lease holder from the process that previously owned this attempt.
@@ -1002,7 +1031,7 @@ func (s *Service) loadOrCreate(ctx context.Context, partitionID, partitionDate, 
 		return State{}, "", "", err
 	}
 	state = State{
-		SchemaVersion: 1, PartitionID: partitionID, Region: s.Config.Region,
+		SchemaVersion: 1, EncryptionKeyID: keyID, PartitionID: partitionID, Region: s.Config.Region,
 		ClusterName: s.Config.ClusterName, StorageID: s.Config.StorageID,
 		PartitionDate: partitionDate, ObjectPrefix: objectPrefix(s.Config.Region, s.Config.ClusterName, s.Config.StorageID, partitionDate, attemptID),
 		Status: StatusLocked, ActiveSourceInstance: sourceInstance,
@@ -1083,6 +1112,9 @@ func (s *Service) needsReconciliation(ctx context.Context, state State, etag str
 }
 
 func (s *Service) validate(date string) error {
+	if len(s.Config.EncryptionKey) != 0 && len(s.Config.EncryptionKey) != 32 {
+		return errors.New("archive encryption key must be 32 bytes")
+	}
 	if s.Config.Region == "" || s.Config.SourceInstance == "" || (s.Config.ClusterName == "") != (s.Config.StorageID == "") {
 		return errors.New("region and source instance are required")
 	}

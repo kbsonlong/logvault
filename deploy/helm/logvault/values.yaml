@@ -9,6 +9,9 @@ victoriaLogs:
   replicas: 3
   retentionPeriod: 93d
   timezone: UTC
+  podAntiAffinity:
+    enabled: false
+    topologyKey: topology.kubernetes.io/zone
   service:
     port: 9428
   persistence:
@@ -42,6 +45,13 @@ archive:
   startDate: ""
   scheduleUTC: "02:00"
   timezone: UTC
+  encryption:
+    # Mount a Kubernetes Secret only into the Archive sidecar. The key file
+    # must contain exactly 32 raw random bytes.
+    enabled: false
+    secretName: ""
+    keyFile: encryption.key
+    mountPath: /run/logvault-encryption
   region: kind-local
   sourceInstance: ""
   retentionDays: 366

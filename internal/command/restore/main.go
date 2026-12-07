@@ -14,6 +14,7 @@ import (
 )
 
 type config struct {
+	encryptionKey     []byte
 	region            string
 	archiveBucket     string
 	stateBucket       string
@@ -58,7 +59,7 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 		strings.TrimSpace(*toDate) != "" || strings.TrimSpace(*storageDataPath) != "" ||
 		strings.TrimSpace(*clusterName) != "" || strings.TrimSpace(*storageID) != ""
 	if legacyMode == rangeMode {
-		return errors.New("choose either --partition with --destination, or --region with --from-date, --to-date, and --storage-data-path")
+		return errors.New("usage: choose either --partition with --destination, or --region with --from-date, --to-date, and --storage-data-path")
 	}
 	if legacyMode && (strings.TrimSpace(*partition) == "" || strings.TrimSpace(*destination) == "") {
 		return errors.New("--partition and --destination must be used together")
@@ -82,7 +83,7 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 	states := archive.S3StateStore{Store: stateStore}
 	objects := archive.S3Objects{Store: archiveStore}
 	if legacyMode {
-		manifest, err := archive.DownloadCommittedArchive(ctx, states, objects, strings.TrimSpace(*partition), strings.TrimSpace(*destination))
+		manifest, err := archive.DownloadCommittedArchive(ctx, states, objects, strings.TrimSpace(*partition), strings.TrimSpace(*destination), cfg.encryptionKey)
 		if err != nil {
 			return fmt.Errorf("download committed archive: %w", err)
 		}
@@ -91,7 +92,7 @@ func run(ctx context.Context, args []string, lookupEnv func(string) (string, boo
 	}
 	manifests, err := archive.RestoreCommittedDateRange(ctx, states, objects,
 		strings.TrimSpace(*region), strings.TrimSpace(*clusterName), strings.TrimSpace(*storageID),
-		strings.TrimSpace(*fromDate), strings.TrimSpace(*toDate), strings.TrimSpace(*storageDataPath))
+		strings.TrimSpace(*fromDate), strings.TrimSpace(*toDate), strings.TrimSpace(*storageDataPath), cfg.encryptionKey)
 	if err != nil {
 		return fmt.Errorf("restore committed date range: %w", err)
 	}
@@ -116,6 +117,11 @@ func loadConfig(lookupEnv func(string) (string, bool)) (config, error) {
 		secretAccessKey:   firstEnv(lookupEnv, "LOGVAULT_S3_SECRET_KEY", "LOGVAULT_MINIO_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"),
 		sessionToken:      firstEnv(lookupEnv, "LOGVAULT_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
 		objectLockEnabled: false,
+	}
+	var err error
+	cfg.encryptionKey, err = archive.LoadEncryptionKey(firstEnv(lookupEnv, "LOGVAULT_ENCRYPTION_KEY_FILE"))
+	if err != nil {
+		return config{}, err
 	}
 	if cfg.region == "" || cfg.archiveBucket == "" || cfg.stateBucket == "" {
 		return config{}, errors.New("LOGVAULT_S3_REGION, LOGVAULT_ARCHIVE_BUCKET, and LOGVAULT_STATE_BUCKET are required")

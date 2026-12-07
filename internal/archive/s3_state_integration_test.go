@@ -119,11 +119,12 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 		data[i] = byte(i % 251)
 	}
 	source := &testSnapshotSource{root: root, content: data}
+	encryptionKey := bytes.Repeat([]byte{0x5a}, 32)
 	partitionDate := time.Now().UTC().Add(-48 * time.Hour).Format("20060102")
 	service := &Service{
 		Config: Config{
 			Region:         fmt.Sprintf("integration-%d", time.Now().UnixNano()),
-			SourceInstance: "victoria-logs-a", SnapshotRoot: root, RetentionDays: 366,
+			SourceInstance: "victoria-logs-a", SnapshotRoot: root, RetentionDays: 366, EncryptionKey: encryptionKey,
 		},
 		Source: source, Objects: S3Objects{Store: archiveObjects},
 		States: S3StateStore{Store: stateObjects},
@@ -153,7 +154,7 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 	if decodeErr != nil || closeErr != nil {
 		t.Fatalf("read manifest: decode=%v close=%v", decodeErr, closeErr)
 	}
-	if !manifest.Verified || manifest.FileCount != 1 || manifest.Files[0].VersionID == "" || manifest.Files[0].Size != int64(len(data)) {
+	if !manifest.Verified || manifest.Encryption != encryptionFormat || manifest.FileCount != 1 || manifest.Files[0].VersionID == "" || manifest.Files[0].Size <= int64(len(data)) {
 		t.Fatalf("manifest does not describe uploaded snapshot: %+v", manifest)
 	}
 	for _, ref := range []ObjectRef{committed.Committed.Manifest, committed.Committed.Commit} {
@@ -167,7 +168,7 @@ func TestMinIOArchiveEndToEnd(t *testing.T) {
 	}
 
 	restoreDir := filepath.Join(t.TempDir(), "restored")
-	restoredManifest, err := DownloadCommittedArchive(ctx, service.States, service.Objects, committed.PartitionID, restoreDir)
+	restoredManifest, err := DownloadCommittedArchive(ctx, service.States, service.Objects, committed.PartitionID, restoreDir, encryptionKey)
 	if err != nil {
 		t.Fatal(err)
 	}
